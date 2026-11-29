@@ -404,7 +404,7 @@ test("MySQL: a JSON_TABLE runs as written, its text columns in the collation of 
   const root = project(own.url, "mysql2");
   const table = (column: string) => `json_table(:names::json('{"type": "array", "items": {"type": "string"}}'), '$[*]' columns (${column} path '$')) as j`;
   try {
-    const [[{ collation }]] = (await own.db.query("select @@collation_database as collation")) as [{ collation: string }[]];
+    const collation = ((await own.rows("select @@collation_database as collation")) as { collation: string }[])[0]!.collation;
     // mysql2 connects with utf8mb4_unicode_ci, which a column of that collation compares with, as the type check's session does.
     const legacy = await built(root, "legacy", `select p.id from people p join ${table("n varchar(40)")} on p.legacy = j.n order by p.id\n`);
     assert.deepEqual(((await legacy.run(own.db, { names: ["Alan"] })) as object[]).map((r) => ({ ...r })), [{ id: 2 }]);
