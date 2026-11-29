@@ -7,5 +7,7 @@ nested_tags.sql: many (doc: json {"type":"object"}) -> { id: int }
 number_column.sql: many (ids: json {"type":"array","items":{"type":"integer"}}) -> { name: varchar(≤40) }
 other_collation.sql: many (codes: json {"type":"array","items":{"type":"string"}}) -> { id: int }
 own_charset.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> { id: int }
+row_upsert.sql: none (n: { id: int, body: text }) -> {  }
 rows_parameter.sql: many (names: ({ name: varchar })[]) -> { id: int }
 shape.sql: many (d: json {"type":"array","items":{"type":"string"}}) -> { o: json { n: text? } }
+union_names.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> {  } !! reylo6: Illegal mix of collations for operation 'UNION'. A json_table column of a character type takes the connection's collation where it names none: write the collation of what it is compared with after its type, as `name VARCHAR(40) COLLATE utf8mb4_0900_ai_ci PATH '$'` for the database's, or pass the rows as a ::rows(…) parameter
