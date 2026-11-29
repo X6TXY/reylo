@@ -80,7 +80,14 @@ EXTEND = {
     # A session's id as a variable, or in a stored program as one of its own.
     "KillStmt": ["KillOrKillTiDB singleAtIdentifier", 'KillOrKillTiDB "CONNECTION" singleAtIdentifier', 'KillOrKillTiDB "QUERY" singleAtIdentifier', "KillOrKillTiDB identifier"],
     "FlushOption": ['"OPTIMIZER_COSTS"', '"USER_RESOURCES"', 'TableOrTables TableNameList "FOR" "EXPORT"'],
-    "ColumnOption": ['"SRID" NUM'],
+    # A column's SRID, whether `select *` shows it (MySQL 8.0.23's VISIBLE and INVISIBLE), and its
+    # engine's attribute.
+    "ColumnOption": ['"SRID" NUM', "IndexInvisible", '"ENGINE_ATTRIBUTE" EqOpt stringLit'],
+    # A table made from a query in parentheses, with no AS: `create table copy (select id from a)`.
+    "TableElementListOpt": ["SubSelect"],
+    "AlterTableSpec": ['"ALTER" ColumnKeywordOpt ColumnName "SET" IndexInvisible'],
+    # AUTOEXTEND_SIZE takes a number of bytes as well as a size with its unit (`4M`).
+    "TableOption": ['"AUTOEXTEND_SIZE" EqOpt LengthNum'],
     "BeginTransactionStmt": ['"BEGIN" "WORK"', '"START" "TRANSACTION" "READ" "ONLY" \',\' "WITH" "CONSISTENT" "SNAPSHOT"', '"START" "TRANSACTION" "READ" "WRITE" \',\' "WITH" "CONSISTENT" "SNAPSHOT"', '"START" "TRANSACTION" "WITH" "CONSISTENT" "SNAPSHOT" \',\' "READ" "ONLY"', '"START" "TRANSACTION" "WITH" "CONSISTENT" "SNAPSHOT" \',\' "READ" "WRITE"'],
     "CommitStmt": ['"COMMIT" "WORK"', '"COMMIT" "WORK" CompletionTypeWithinTransaction'],
     "RollbackStmt": ['"ROLLBACK" "WORK"', '"ROLLBACK" "WORK" CompletionTypeWithinTransaction'],
@@ -91,6 +98,9 @@ EXTEND = {
 
 # Rules replaced whole: each name and its alternatives, "" for the empty one.
 REPLACE = {
+    # A column's default is a literal, the current time, or any expression in parentheses: `default (a * a)`,
+    # `default (cast('x' as char charset ascii))`. TiDB's call without parentheses MySQL refuses.
+    "DefaultValueExpr": ["NowSymOptionFraction", "SignedLiteral", "NextValueForSequence", "'(' Expression ')'"],
     # MySQL takes INTO right after the select list as well as at the end, and HAVING without FROM.
     "SelectStmtBasic": ['"SELECT" SelectStmtOpts SelectStmtFieldList SelectIntoEarly'],
     # INTO goes before or after the locking clauses, of which there may be several.
