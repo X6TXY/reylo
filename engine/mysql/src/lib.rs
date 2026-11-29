@@ -8,10 +8,10 @@
 
 pub mod api;
 pub mod capabilities;
+pub mod does;
 pub mod errors;
 pub mod host;
 pub mod mysql;
-pub mod mysql_collation;
 pub mod mysql_derived;
 pub mod mysql_keys;
 pub mod mysql_labels;
