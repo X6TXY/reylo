@@ -442,6 +442,8 @@ async fn mysql_fingerprint(conn: &mut Option<mysql_async::Conn>, url: &str) -> R
 async fn mysql_conn<'c>(conn: &'c mut Option<mysql_async::Conn>, url: &str) -> Result<&'c mut mysql_async::Conn, Failure> {
     if conn.is_none() {
         let mut opened = reylo_engine::mysql::open(url).await?.0;
+        // The character set and collation the type check prepares in, so the two agree.
+        reylo_engine::mysql::names(&mut opened).await;
         // Waiting on a table's lock at most as long as the type check does.
         reylo_engine::mysql::bound_lock_wait(&mut opened).await;
         *conn = Some(opened);

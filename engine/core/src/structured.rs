@@ -1308,6 +1308,13 @@ fn text_member(m: &Member) -> bool {
     m.schema.is_none() && matches!(base, "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set")
 }
 
+/// Whether a member's MySQL type is a character type and its length alone: `varchar(40)`, `text`.
+fn bare_text(m: &Member) -> bool {
+    let t = mysql_type(&m.ty);
+    let Some(rest) = ["char", "varchar", "tinytext", "text", "mediumtext", "longtext"].iter().find_map(|base| t.strip_prefix(base)) else { return false };
+    m.schema.is_none() && (rest.is_empty() || rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+}
+
 /// What the expansion writes for `found`, standing where the author put it.
 pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server) -> Lowered {
     // A typed JSON parameter is the dialect's JSON parameter, its schema left out: Postgres
@@ -1504,12 +1511,13 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         w.push(", ");
                     }
                     let ty = if m.schema.is_some() { json_type(m, dialect) } else if binary(m, dialect) { "longtext".to_string() } else { m.ty.clone() };
-                    // A text member's column names the database's collation, which one that names
-                    // none would take from the connection: an insert's value then compares with
-                    // its table's columns, as in ON DUPLICATE KEY UPDATE. A character set other
-                    // than JSON's own would convert the JSON's text into it.
+                    // A bare text member's column names the database's collation, which one that
+                    // names none would take from the connection: an insert's value then compares
+                    // with its table's columns, as in ON DUPLICATE KEY UPDATE. A member whose type
+                    // says more of its text keeps it, and a character set other than JSON's own
+                    // would convert the JSON's text into it.
                     let collate = match &server.collation {
-                        Some((charset, collation)) if text_member(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
+                        Some((charset, collation)) if bare_text(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
                         _ => String::new(),
                     };
                     w.member(k, &format!("{} {ty}{collate} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
@@ -2588,6 +2596,10 @@ mod tests {
             my(&mysql_8()),
             "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) COLLATE utf8mb4_0900_ai_ci PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
         );
+        // A member whose type names its own character set keeps its column as written.
+        let own = "select r.name from :p::rows(name varchar(40) character set latin1 not null) r";
+        let own = expand(own, find(own, Dialect::Mysql, &mysql_8()).unwrap(), Dialect::Mysql, &mysql_8()).sql;
+        assert!(own.contains("`name` varchar(40) character set latin1 PATH"), "{own}");
         // Without the collation (a server that did not say), the column as it is.
         assert!(my(&Server::default()).contains("(SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`x` AS `x`, "));
         // MariaDB compares its JSON_TABLE's text with any column already, and reads a JSON null as SQL NULL.

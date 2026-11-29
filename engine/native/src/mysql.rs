@@ -33,15 +33,16 @@ const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
 /// already has is kept.
 const LOCK_WAIT: &str = "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)";
 
-/// The character set and collation mysql2 connects with, which a connection that analyzes for the
-/// loader runs. The connection's collation is the one a JSON_TABLE column of a character type and a
-/// CAST to CHAR take, so a statement is prepared in the collation it runs in; mysql_async's
-/// handshake asks for `utf8mb4_general_ci`.
+/// The character set and collation mysql2 connects with, which every connection that analyzes
+/// runs, the Rust crate's included, so that the two type checks agree. The connection's collation
+/// is the one a JSON_TABLE column of a character type and a CAST to CHAR take, so a statement is
+/// prepared in the collation it runs in on mysql2; mysql_async's handshake asks for
+/// `utf8mb4_general_ci`.
 const NAMES: &str = "set names utf8mb4 collate utf8mb4_unicode_ci";
 
 /// [`NAMES`] run on a connection that analyzes. A server that has no such collation is analyzed in
 /// the one the handshake gave.
-async fn names(conn: &mut Conn) {
+pub async fn names(conn: &mut Conn) {
     let _ = conn.query_drop(NAMES).await;
 }
 
