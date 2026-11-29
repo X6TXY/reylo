@@ -105,16 +105,12 @@ impl Project {
         reylo_migrate::lock::write(&self.dir.join("reylo").join(reylo_migrate::lock::LOCK), &reylo_migrate::lock::Lock { schema: None, entries }).unwrap();
     }
 
-    /// The project's files as `reylo::migrate!()` would compile them in.
+    /// The project's files as `reylo::migrate!()` compiles them in.
     fn migrator(&self) -> Migrator {
         let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-        let mut names: Vec<String> = std::fs::read_dir(self.dir.join("reylo/migrations")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        names.sort();
-        let files: Vec<(&'static str, &'static str)> = names.into_iter().map(|name| (leak(name.clone()), leak(std::fs::read_to_string(self.dir.join("reylo/migrations").join(&name)).unwrap()))).collect();
-        let lock = std::fs::read_to_string(self.dir.join("reylo").join(reylo_migrate::lock::LOCK)).ok().map(leak);
-        let schema = std::fs::read_to_string(self.dir.join("reylo/schema.sql")).ok().map(leak);
-        let facts = leak(reylo_migrate::facts::written(files.iter().map(|(_, text)| *text).chain(schema), &[reylo_migrate::Dialect::of_url(&self.url).unwrap()]));
-        Migrator::__new("reylo", Box::leak(files.into_boxed_slice()), lock, schema, facts)
+        let held = reylo_migrate::facts::held(&self.dir.join("reylo"), &[reylo_migrate::Dialect::of_url(&self.url).unwrap()]).unwrap();
+        let files: Vec<(&'static str, &'static str)> = held.files.into_iter().map(|(name, text)| (leak(name), leak(text))).collect();
+        Migrator::__new("reylo", Box::leak(files.into_boxed_slice()), held.lock.map(leak), held.schema.map(leak), leak(held.facts))
     }
 
     fn options(&self) -> reylo_migrate::Options {
@@ -221,14 +217,15 @@ async fn scenario<DB: reylo::migrate::Database>(p: &Project, pool: impl AsyncFn(
     reaching.write("20260104000000_reach.sql", reach);
     reaching.lock();
     let refused = reaching.migrator().run(&pool(&reaching).await).await.unwrap_err();
-    assert!(refused.problems().iter().any(|problem| problem.code == "not-replayable") && refused.applied().is_empty(), "{refused}");
+    let read = |problem: &reylo::migrate::Problem| problem.code == "not-replayable" && !problem.notes.iter().any(|note| note.contains("holds no reading"));
+    assert!(refused.problems().iter().any(read) && refused.applied().is_empty(), "{refused}");
     let (code, out) = reaching.cli(true).await;
     assert!(code != 0 && out.contains("can't be replayed in a shadow database"), "{out}");
     std::fs::remove_file(reaching.dir.join("reylo/migrations/20260104000000_reach.sql")).unwrap();
     reaching.lock();
     std::fs::write(reaching.dir.join("reylo/schema.sql"), schema).unwrap();
     let status = reaching.migrator().status(&pool(&reaching).await).await.unwrap();
-    assert!(!status.is_current() && status.problems().iter().any(|problem| problem.code == "not-replayable"), "{status}");
+    assert!(!status.is_current() && status.problems().iter().any(read), "{status}");
     let (code, out) = reaching.cli(false).await;
     assert!(code != 0 && out.contains("can't be replayed in a shadow database"), "{out}");
 

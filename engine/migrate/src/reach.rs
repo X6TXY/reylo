@@ -52,9 +52,11 @@ fn postgres(sql: &str) -> Option<Unreplayable> {
             Some(refused(&sql[at..end], Dialect::Postgres, why, Some(instead)))
         }),
         Err(syntax::postgres::Error::Parse(e) | syntax::postgres::Error::Scan(e)) => {
-            // The statement shown is the first that doesn't read on its own.
-            let pieces = crate::sql::split_statements(sql, Dialect::Postgres);
-            let piece = pieces.iter().find(|p| syntax::postgres::parse(&p.text, 0).is_err()).map_or(sql, |p| p.text.as_str());
+            // The statement shown is the one the first error falls in, as the lossless tree places it.
+            let tree = syntax::postgres::parse_tree(sql);
+            let spans = syntax::statements(syntax::Dialect::Postgres, &tree);
+            let at = tree.errors.first().map_or(0, |e| e.start);
+            let piece = spans.iter().rev().find(|(start, _)| *start <= at).or(spans.first()).map_or(sql, |(start, end)| &sql[*start as usize..*end as usize]);
             Some(refused(piece, Dialect::Postgres, format!("Reylo can't read it as Postgres ({e}), so it can't tell that it stays in the shadow"), Some(Instead::Rewrite)))
         }
     })
@@ -114,8 +116,8 @@ fn postgres_reach(node: &N) -> Option<(&'static str, Instead)> {
 /// The grammar is TiDB's, with the MySQL it lacks added, so it is not the server's own: a statement
 /// it can't read may still run. Where it reads one only by repairing it (taking a token out, or one
 /// in), the repair is a guess at what was meant, which may be some other statement (`start replica`
-/// reads as `start transaction`). So a reading with any error is no reading, and a piece no mode
-/// reads, for some version, is refused too.
+/// reads as `start transaction`). So a statement read with an error is not read, and a piece no
+/// mode reads whole, for some version, is refused too.
 fn mysql(sql: &str) -> Option<Unreplayable> {
     let (reach, unread) = mysql_readings(sql);
     reach.or(unread)
@@ -131,13 +133,20 @@ fn mysql_readings(sql: &str) -> (Option<Unreplayable>, Option<Unreplayable>) {
             for bits in 0..8u8 {
                 let options = syntax::mysql::Options { version, ansi_quotes: bits & 1 != 0, backslash_escapes: bits & 2 == 0, ignore_space: bits & 4 != 0, ..Default::default() };
                 let tree = syntax::mysql::parse_tree_with(&piece.text, options);
-                if let Some(e) = tree.errors.first() {
-                    let why = format!("Reylo can't read it as MySQL ({}), so it can't tell that it stays in the shadow", e.message);
-                    unread.get_or_insert_with(|| refused(&piece.text, Dialect::Mysql, why, Some(Instead::Rewrite)));
-                    continue;
+                // Each error is the statement's it falls in, which holds the tokens a repair took
+                // out, or the one before it: an error at the end of the text is the last one's. A
+                // statement with none is read, whatever its neighbours hold.
+                let spans = syntax::statements(syntax::Dialect::Mysql, &tree);
+                let owner = |at: u32| spans.partition_point(|(start, _)| *start <= at).saturating_sub(1);
+                let broken: Vec<usize> = tree.errors.iter().map(|e| owner(e.start)).collect();
+                match tree.errors.first() {
+                    Some(e) => {
+                        let why = format!("Reylo can't read it as MySQL ({}), so it can't tell that it stays in the shadow", e.message);
+                        unread.get_or_insert_with(|| refused(&piece.text, Dialect::Mysql, why, Some(Instead::Rewrite)));
+                    }
+                    None => whole = true,
                 }
-                whole = true;
-                for id in outermost(&tree, syntax::Dialect::Mysql, "Statement") {
+                for id in outermost(&tree, syntax::Dialect::Mysql, "Statement").into_iter().filter(|id| !broken.contains(&owner(tree.node(*id).start))) {
                     if let Some((why, instead)) = mysql_reach(&tree, id) {
                         return (Some(refused(tree.slice(id), Dialect::Mysql, why, instead)), None);
                     }
@@ -435,9 +444,14 @@ mod tests {
         for sql in ["SELECT '\\' # '; PURGE BINARY LOGS BEFORE NOW();", "SELECT \"\\\" # \"; CHANGE REPLICATION SOURCE TO SOURCE_HOST = 'x';"] {
             assert!(unreplayable(sql, m).is_some_and(|u| u.instead == Some(Instead::Rewrite) && !u.statement.starts_with("SELECT")), "{sql}");
         }
+        // A statement a reading can read is checked, whatever a neighbour it can't read holds.
+        assert!(shadow_problem("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';\nSELECT 'x\\'; DROP DATABASE app; SELECT '", m).is_some_and(|why| why.contains("DROP DATABASE app: it changes the server itself")));
+        assert!(shadow_problem("CREATE TABLE event (begin INT) COMMENT '\\' # '; DROP DATABASE app; SELECT 1 2", m).is_some_and(|why| why.contains("DROP DATABASE app: it changes the server itself")));
         // Postgres reads a file whole, as its server does, and a text it can't read is refused at the statement that doesn't read.
         let u = unreplayable("create table t (id int); selec 1; create role x", Dialect::Postgres).unwrap();
         assert_eq!((u.statement.as_str(), u.instead), ("selec 1", Some(Instead::Rewrite)));
+        let rule = unreplayable("create rule r as on insert to t do also (insert into a values (1); insert into b values (2)); create table u (id int); selec 2", Dialect::Postgres).unwrap();
+        assert_eq!(rule.statement, "selec 2");
         assert!(u.why.starts_with("Reylo can't read it as Postgres (syntax error at or near"), "{}", u.why);
         // A schema's own statements are read with it.
         assert!(shadow_problem("create schema s grant create on database app to bob", Dialect::Postgres).is_some());
@@ -514,7 +528,7 @@ mod tests {
         let options = |embedded: crate::Embedded| crate::Options { url: String::new(), shadow_url: None, dir: Default::default(), schema: Default::default(), lock: Default::default(), cache: Default::default(), root: Default::default(), embedded: Some(std::sync::Arc::new(embedded)) };
         let held = options(held);
         assert!(held.facts(texts[1], Dialect::Mysql).unreplayable.is_some());
-        assert!(held.facts("select 1", Dialect::Mysql).unreplayable.is_some_and(|u| u.why.starts_with("this build of the app holds no reading of it")));
+        assert!(held.facts("select 1", Dialect::Mysql).unreplayable.is_some_and(|u| u.why.starts_with("the build holds no reading of it")));
         assert_eq!(options(crate::Embedded { facts: vec![crate::facts::HeldFacts { sum: crate::facts::sum("select 1"), dialect: "mysql".into(), facts: Default::default() }], ..Default::default() }).facts("select 1", Dialect::Mysql), crate::facts::Facts::default());
     }
 }

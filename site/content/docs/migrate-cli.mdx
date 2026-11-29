@@ -643,7 +643,7 @@ Every command refuses a migration that would reach past its shadow, `deploy` and
 
 - changes a role, a database, a tablespace or a server setting
 - on MySQL, names a database, as in `app.users`
-- on MySQL, is one Reylo can't read
+- on Postgres or MySQL, is one Reylo can't read
 
 Make roles with your server's setup, outside the migrations. Reylo doesn't inspect `do` blocks or the SQL a MySQL `prepare` runs, so every shadow runs them on your database's server unless `shadow_url` names another.
 

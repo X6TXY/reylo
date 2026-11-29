@@ -105,49 +105,25 @@ fn migrations() -> syn::Result<TokenStream2> {
     let shown = home.strip_prefix(&root).unwrap_or(&home).to_string_lossy().replace('\\', "/");
     let shown = if shown.is_empty() { ".".to_string() } else { shown };
     let dir = home.join("migrations");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    if !dir.is_dir() {
         return Err(syn::Error::new(span, format!("there is no {}/migrations directory ({}): reylo migrate init makes one", shown, dir.display())));
-    };
-    let mut files: Vec<(String, std::path::PathBuf)> = entries.filter_map(Result::ok).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).filter(|(name, _)| !name.starts_with('.')).collect();
-    files.sort();
-    // Each file is read once, and its text compiled in as it was read, so that what the build holds
-    // is the text its facts were read from; `include_str!` beside it only has Cargo build again when
-    // the file changes.
-    let read = |path: &std::path::Path| std::fs::read_to_string(path).map_err(|e| syn::Error::new(span, format!("{} can't be read: {e}", path.display())));
-    let mut tracked = Vec::new();
-    let mut held: Vec<(String, String)> = Vec::new();
-    for (name, path) in &files {
-        // Each migration with its text; any other entry, a directory among them, by its name alone,
-        // which deploy and status name as a stray, as they do on the command line.
-        if name.ends_with(".sql") && path.is_file() {
-            tracked.push(path.to_string_lossy().into_owned());
-            held.push((name.clone(), read(path)?));
-        } else {
-            held.push((name.clone(), String::new()));
-        }
     }
     if let Some(error) = reylo_build::analysis::old_lock(&home, &shown) {
         return Err(syn::Error::new(span, error));
     }
-    let mut optional = |path: std::path::PathBuf| -> syn::Result<Option<String>> {
-        if !path.is_file() {
-            return Ok(None);
-        }
-        tracked.push(path.to_string_lossy().into_owned());
-        read(&path).map(Some)
-    };
-    let lock = optional(home.join("reylo.lock"))?;
-    let schema = optional(home.join("schema.sql"))?;
-    // What each dialect the crate runs on reads of each text the build holds, with the parser the
-    // command line reads them with, which the deploy, built without it, holds them to.
+    // Each file is read once, and the text compiled in is the one read, which the facts are of:
+    // what each dialect the crate runs on reads of each text, with the parser the command line reads
+    // them with, which the deploy, built without it, holds them to. `include_str!` beside it only
+    // has Cargo build again when a file changes.
     let dialects: Vec<reylo_migrate::Dialect> = [(cfg!(feature = "postgres"), reylo_migrate::Dialect::Postgres), (cfg!(feature = "mysql"), reylo_migrate::Dialect::Mysql), (cfg!(feature = "sqlite"), reylo_migrate::Dialect::Sqlite)].into_iter().filter_map(|(on, d)| on.then_some(d)).collect();
-    let facts = reylo_migrate::facts::written(held.iter().map(|(_, text)| text.as_str()).chain(schema.as_deref()), &dialects);
-    let files = held.iter().map(|(name, text)| quote!((#name, #text)));
+    let held = reylo_migrate::facts::held(&home, &dialects).map_err(|e| syn::Error::new(span, e))?;
+    let tracked = held.read.iter().map(|path| path.to_string_lossy().into_owned());
+    let files = held.files.iter().map(|(name, text)| quote!((#name, #text)));
     let some = |text: &Option<String>| match text {
         Some(text) => quote!(::core::option::Option::Some(#text)),
         None => quote!(::core::option::Option::None),
     };
-    let (lock, schema) = (some(&lock), some(&schema));
+    let (lock, schema, facts) = (some(&held.lock), some(&held.schema), &held.facts);
     Ok(quote!({
         #(const _: &str = ::core::include_str!(#tracked);)*
         ::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema, #facts)

@@ -57,7 +57,7 @@ impl Facts {
     /// What a build that holds no reading of `sql` takes it to be: a text nothing vouches for, which
     /// a shadow can't be trusted to replay.
     pub fn unread(sql: &str, d: Dialect) -> Facts {
-        let why = "this build of the app holds no reading of it, so it can't tell that it stays in the shadow: build the app again".to_string();
+        let why = "the build holds no reading of it by Reylo's parser, so it can't tell that it stays in the shadow".to_string();
         Facts { unreplayable: Some(Unreplayable { statement: crate::sql::shown(sql, d), why, instead: None }) }
     }
 }
@@ -96,6 +96,50 @@ pub fn written<'a>(texts: impl IntoIterator<Item = &'a str>, dialects: &[Dialect
         }
     }
     serde_json::to_string(&all).expect("facts serialize")
+}
+
+/// A project's files as a build holds them: the entries of its migrations directory in name order,
+/// each `.sql` file with its text and any other entry by its name alone (deploy and status name it
+/// as a stray), its lock and `schema.sql` where they are, the files read, and the facts of every text
+/// it holds, as [`written`] writes them. `reylo::migrate!()` compiles it into the app.
+#[cfg(feature = "parse")]
+pub struct Held {
+    pub files: Vec<(String, String)>,
+    pub lock: Option<String>,
+    pub schema: Option<String>,
+    pub read: Vec<std::path::PathBuf>,
+    pub facts: String,
+}
+
+/// The files of the project whose Reylo directory is `home` (`reylo/`), as a build holds them, with
+/// the facts of each for each dialect named.
+#[cfg(feature = "parse")]
+pub fn held(home: &std::path::Path, dialects: &[Dialect]) -> Result<Held, String> {
+    let text = |path: &std::path::Path| std::fs::read_to_string(path).map_err(|e| format!("{} can't be read: {e}", path.display()));
+    let dir = home.join("migrations");
+    let mut entries: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&dir).map_err(|e| format!("{} can't be read: {e}", dir.display()))?.filter_map(Result::ok).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).filter(|(name, _)| !name.starts_with('.')).collect();
+    entries.sort();
+    let (mut files, mut read) = (Vec::new(), Vec::new());
+    for (name, path) in entries {
+        if name.ends_with(".sql") && path.is_file() {
+            files.push((name, text(&path)?));
+            read.push(path);
+        } else {
+            files.push((name, String::new()));
+        }
+    }
+    let mut optional = |path: std::path::PathBuf| -> Result<Option<String>, String> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let held = text(&path)?;
+        read.push(path);
+        Ok(Some(held))
+    };
+    let lock = optional(home.join(crate::lock::LOCK))?;
+    let schema = optional(home.join("schema.sql"))?;
+    let facts = written(files.iter().map(|(_, text)| text.as_str()).chain(schema.as_deref()), dialects);
+    Ok(Held { files, lock, schema, read, facts })
 }
 
 /// What [`written`] wrote.
