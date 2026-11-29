@@ -571,7 +571,7 @@ join json_table(:names, '$[*]' columns (
 
 A `cast(… as char)` takes the connection's collation too. Prefer `::text`, which takes the column's.
 
-The type check prepares under mysql2's default collation, `utf8mb4_unicode_ci`. A connection set to another, by a `charset` in its URL or by a driver such as Bun.sql, can refuse such a comparison when it runs. Naming the collation makes it run on any connection.
+The type check prepares under mysql2's default collation, `utf8mb4_unicode_ci`. Another connection can refuse such a comparison when it runs: one with a `charset` in its URL, or Bun.sql's<Rust> or sqlx 0.9's</Rust>. Naming the collation makes it run on any connection.
 
 ## Database errors
 

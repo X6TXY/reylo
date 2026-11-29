@@ -400,7 +400,7 @@ test("MySQL: a JSON value nothing constrains is Json, and its parameter's null i
 });
 
 test("MySQL: a JSON_TABLE runs as written, its text columns in the collation of mysql2's session, and one a column of another collation refuses says how to name its own", { skip: mysqlLive }, async () => {
-  const own = await mysqlDatabase("reylo_json_table_collation", "create table people (id int primary key, name varchar(40) not null, legacy varchar(40) collate utf8mb4_unicode_ci not null); insert into people values (1, 'Ada', 'Ada'), (2, 'Alan', 'Alan')");
+  const own = await mysqlDatabase("reylo_json_table_collation", "create table people (id int primary key, name varchar(40) not null, legacy varchar(40) collate utf8mb4_unicode_ci not null); insert into people values (1, 'Ada', 'Ada'), (2, 'Alan', 'Alan'); create table notes (id int primary key, body text not null, status enum('ready','done') not null)");
   const root = project(own.url, "mysql2");
   const table = (column: string) => `json_table(:names::json('{"type": "array", "items": {"type": "string"}}'), '$[*]' columns (${column} path '$')) as j`;
   try {
@@ -414,6 +414,20 @@ test("MySQL: a JSON_TABLE runs as written, its text columns in the collation of 
     assert.deepEqual(((await named.run(own.db, { names: ["Ada"] })) as object[]).map((r) => ({ ...r })), [{ id: 1 }]);
     const rows = await built(root, "rows", "select p.id from people p join :names::rows(name varchar(40) not null) as r on r.name = p.name order by p.id\n");
     assert.deepEqual(((await rows.run(own.db, { names: [{ name: "Ada" }, { name: "Alan" }] })) as object[]).map((r) => ({ ...r })), [{ id: 1 }, { id: 2 }]);
+    // A member that names its character set keeps it.
+    const latin = await built(root, "latin", "select p.id from people p join :names::rows(name varchar(40) character set latin1 not null) as r on r.name = p.name order by p.id\n");
+    assert.deepEqual(((await latin.run(own.db, { names: [{ name: "Alan" }] })) as object[]).map((r) => ({ ...r })), [{ id: 2 }]);
+    // An insert's text and labels compare with its table's columns, for one row and for several.
+    const one = await built(root, "one", "insert into notes :n::row(id int not null, body text not null, status enum('ready','done') not null) on duplicate key update body = concat(notes.body, n.body), status = if(notes.status = n.status, 'done', 'ready')\n");
+    for (let k = 0; k < 2; k++) await one.run(own.db, { n: { id: 1, body: "a", status: "ready" } });
+    const many = await built(root, "many", "insert into notes :n::rows(id int not null, body text not null, status enum('ready','done') not null) on duplicate key update body = concat(notes.body, n.body), status = if(notes.status = n.status, 'ready', n.status)\n");
+    await many.run(own.db, { n: [{ id: 1, body: "b", status: "done" }, { id: 2, body: "c", status: "ready" }] });
+    assert.deepEqual(await own.rows("select id, body, status from notes order by id"), [{ id: 1, body: "aab", status: "ready" }, { id: 2, body: "c", status: "ready" }]);
+    // The hint is by the error's number: a mix of three operands (1270) and of a UNION (1271), and none where no JSON_TABLE is.
+    const hint = /Illegal mix of collations.*\. A json_table column of a character type takes/;
+    await assert.rejects(built(root, "three", `select p.id from people p join ${table("n varchar(40)")} on concat(p.name, p.legacy, j.n) = 'x'\n`), hint);
+    await assert.rejects(built(root, "union", `select name from people union select j.n from ${table("n varchar(40)")}\n`), hint);
+    await assert.rejects(built(root, "columns", "select id from people where name = legacy\n"), (e: Error) => /Illegal mix of collations/.test(e.message) && !/json_table column/.test(e.message));
   } finally {
     await closeSessions();
     await own.drop();

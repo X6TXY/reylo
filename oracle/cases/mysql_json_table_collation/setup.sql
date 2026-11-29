@@ -3,8 +3,8 @@
 -- utf8mb4_unicode_ci, and a database MySQL 8 makes is utf8mb4_0900_ai_ci, so comparing such a column
 -- with a table's column of the database's collation is refused with "Illegal mix of collations"
 -- (1267), and the refusal says how to name a collation (`names_in`). The statement runs as written:
--- one that names the collation types (`names_in_collated`, and `key_and_list` and `shape`, which
--- keep their row count and JSON shapes), and so does one whose column meets a column of the
+-- one that names the collation types (`names_in_collated`, and `key_and_list`, which keeps its row
+-- count), and so does one that compares nothing (`shape`), one whose column meets a column of the
 -- connection's collation (`legacy`) or a _bin one, which wins (`code`), a type that names its own
 -- character set, and a number. A `::rows(…)` or `::row(…)` parameter's text takes the database's
 -- collation, an upsert's included (`row_upsert`). A mix in a UNION is refused with the hint too
