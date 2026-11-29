@@ -2543,7 +2543,7 @@
           }
         },
         "rust": {
-          "params": "Query { ids: Vec<i32> }",
+          "params": "Query { ids: Vec<Option<i32>> }",
           "returns": "Vec<{ id: i32, name: String }>"
         }
       }

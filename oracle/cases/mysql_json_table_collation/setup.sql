@@ -6,6 +6,9 @@
 -- one that names the collation types (`names_in_collated`, and `key_and_list` and `shape`, which
 -- keep their row count and JSON shapes), and so does one whose column meets a column of the
 -- connection's collation (`legacy`) or a _bin one, which wins (`code`), a type that names its own
--- character set, and a number. A `::rows(…)` parameter's text takes the database's collation.
+-- character set, and a number. A `::rows(…)` or `::row(…)` parameter's text takes the database's
+-- collation, an upsert's included (`row_upsert`). A mix in a UNION is refused with the hint too
+-- (`union_names`).
 create table users (id int primary key, name varchar(40) not null, tag varchar(20), code varchar(20) collate utf8mb4_bin, legacy varchar(20) collate utf8mb4_unicode_ci);
 create table posts (id int primary key, title text not null);
+create table notes (id int primary key, body text not null);

@@ -33,10 +33,17 @@ const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
 /// already has is kept.
 const LOCK_WAIT: &str = "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)";
 
-/// The character set and collation mysql2 connects with. The connection's collation is the one a
-/// JSON_TABLE column of a character type and a CAST to CHAR take, so a statement is prepared in the
-/// collation it runs in; mysql_async's handshake asks for `utf8mb4_general_ci`.
+/// The character set and collation mysql2 connects with, which a connection that analyzes for the
+/// loader runs. The connection's collation is the one a JSON_TABLE column of a character type and a
+/// CAST to CHAR take, so a statement is prepared in the collation it runs in; mysql_async's
+/// handshake asks for `utf8mb4_general_ci`.
 const NAMES: &str = "set names utf8mb4 collate utf8mb4_unicode_ci";
+
+/// [`NAMES`] run on a connection that analyzes. A server that has no such collation is analyzed in
+/// the one the handshake gave.
+async fn names(conn: &mut Conn) {
+    let _ = conn.query_drop(NAMES).await;
+}
 
 #[derive(Default)]
 pub struct Mysql {
@@ -76,6 +83,7 @@ impl Connection {
     /// The connection opened again where the server dropped it, as the old one is.
     async fn reopen(&mut self) -> Result<(), Value> {
         let mut conn = connect(&self.url, self.bridge.as_deref()).await?.0;
+        names(&mut conn).await;
         if let Some(setup) = &self.setup {
             mysql_async::prelude::Queryable::query_drop(&mut conn, setup).await.map_err(|e| json!({ "status": "unreachable", "message": e.to_string() }))?;
         }
@@ -119,6 +127,7 @@ pub struct Session {
 impl Session {
     pub async fn open(url: &str) -> Result<Session, Failure> {
         let (mut conn, version) = open(url).await?;
+        names(&mut conn).await;
         let setup = lock_wait(&mut conn).await;
         Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup }, version })
     }
@@ -174,6 +183,7 @@ impl Program for Mysql {
                 let bridge = request["bridge"].as_str().map(String::from);
                 match connect(url, bridge.as_deref()).await {
                     Ok((mut conn, version)) => {
+                        names(&mut conn).await;
                         let setup = lock_wait(&mut conn).await;
                         self.next += 1;
                         self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: AnswerCache::until_cleared(), setup });
@@ -276,8 +286,6 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String), Valu
         let _ = conn.disconnect().await;
         return Err(json!({ "status": "notMysql", "server": server }));
     }
-    // A server that has no such collation is analyzed in the one the handshake gave.
-    let _ = conn.query_drop(NAMES).await;
     Ok((conn, version.unwrap_or_default()))
 }
 

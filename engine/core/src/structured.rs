@@ -1504,7 +1504,15 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         w.push(", ");
                     }
                     let ty = if m.schema.is_some() { json_type(m, dialect) } else if binary(m, dialect) { "longtext".to_string() } else { m.ty.clone() };
-                    w.member(k, &format!("{} {ty} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
+                    // A text member's column names the database's collation, which one that names
+                    // none would take from the connection: an insert's value then compares with
+                    // its table's columns, as in ON DUPLICATE KEY UPDATE. A character set other
+                    // than JSON's own would convert the JSON's text into it.
+                    let collate = match &server.collation {
+                        Some((charset, collation)) if text_member(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
+                        _ => String::new(),
+                    };
+                    w.member(k, &format!("{} {ty}{collate} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
                 }
                 w.push(&format!(")) AS {alias}"));
             };
@@ -2578,7 +2586,7 @@ mod tests {
         let my = |server: &Server| expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server).sql;
         assert_eq!(
             my(&mysql_8()),
-            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
+            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) COLLATE utf8mb4_0900_ai_ci PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
         );
         // Without the collation (a server that did not say), the column as it is.
         assert!(my(&Server::default()).contains("(SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`x` AS `x`, "));
@@ -2601,7 +2609,7 @@ mod tests {
         assert_eq!(f.alias.as_deref(), Some("new"));
         assert_eq!(
             expand(sql, vec![f], Dialect::Mysql, &mysql_8()).sql,
-            "insert into t (`id`, `x`) SELECT new.`id`, new.`x` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) PATH '$.\"x\"' ERROR ON ERROR)) AS new ORDER BY new.`reylo.n` on duplicate key update x = new.x"
+            "insert into t (`id`, `x`) SELECT new.`id`, new.`x` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) COLLATE utf8mb4_0900_ai_ci PATH '$.\"x\"' ERROR ON ERROR)) AS new ORDER BY new.`reylo.n` on duplicate key update x = new.x"
         );
         // Without AS the next word is the statement's, and without an alias the parameter names the table.
         let f = one("insert into t :p::rows(id bigint) on duplicate key update id = p.id", Dialect::Mysql);

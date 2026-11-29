@@ -296,7 +296,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             };
             let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
             let message = match (e.code.as_deref(), &read) {
-                (Some(ILLEGAL_MIX_OF_COLLATIONS), Some(statement)) => collation_hint(message, statement, server.as_deref().ok()),
+                (Some(code), Some(statement)) if MIXED_COLLATIONS.contains(&code) => collation_hint(message, statement, server.as_deref().ok()),
                 _ => message,
             };
             return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() }]));
@@ -2922,8 +2922,9 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
     lex::Rewritten { sql, order: rewritten.order, spans, inserted }
 }
 
-/// ER_CANT_AGGREGATE_2COLLATIONS, "Illegal mix of collations", as the host reports its number.
-const ILLEGAL_MIX_OF_COLLATIONS: &str = "1267";
+/// The errors MySQL raises for an illegal mix of collations, of two, three or more operands, as the
+/// host reports their numbers.
+const MIXED_COLLATIONS: [&str; 3] = ["1267", "1270", "1271"];
 
 /// A refusal for a mix of collations, with how to fix it where the statement has a JSON_TABLE
 /// column of a character type that names no collation, which takes the connection's
@@ -2932,13 +2933,13 @@ const ILLEGAL_MIX_OF_COLLATIONS: &str = "1267";
 /// takes the database's collation. The statement runs as written either way.
 fn collation_hint(message: String, statement: &Statement, server: Option<&[Vec<Value>]>) -> String {
     let Some(mut column) = crate::mysql_params::uncollated_json_columns(statement).into_iter().next() else { return message };
+    // A character set other than JSON's own would convert the JSON's text into it.
     let example = match crate::structured::Server::of(server.unwrap_or_default()).collation {
-        Some((_, collation)) => {
+        Some((charset, collation)) if charset.eq_ignore_ascii_case("utf8mb4") => {
             column.collation = Some(ast::ObjectName::from(vec![ast::Ident::new(collation)]));
-            (column.on_empty, column.on_error) = (None, None);
             format!(", as `{column}` for the database's")
         }
-        None => String::new(),
+        _ => String::new(),
     };
     format!("{message}. A json_table column of a character type takes the connection's collation where it names none: write the collation of what it is compared with after its type{example}, or pass the rows as a ::rows(…) parameter")
 }

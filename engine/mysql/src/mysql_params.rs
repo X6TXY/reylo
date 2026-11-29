@@ -1170,16 +1170,16 @@ struct Walk {
     /// A FROM item names a table by its schema (`db.t`), which `tables` leaves out, or is one the
     /// walk doesn't read.
     by_schema: bool,
-    /// Each column of a character type a JSON_TABLE the author wrote declares with no character
-    /// set or collation, nested ones included.
+    /// Each column of a character type a JSON_TABLE declares with no character set or collation,
+    /// nested ones included.
     uncollated: Vec<ast::JsonTableNamedColumn>,
 }
 
 /// The columns of a character type the statement's JSON_TABLEs declare with no character set or
 /// collation, in text order: MySQL gives each the connection's collation, with the coercibility of a
 /// table's column, so comparing one with a column of another collation fails with "Illegal mix of
-/// collations". A JSON_TABLE the expansion of a `::rows(…)` parameter wrote names its own `reylo.`
-/// alias or ordinality column, and reads its text through a collation of its own, so it is left out.
+/// collations". The expansion of a `::rows(…)` parameter names the database's collation on each of
+/// its own.
 pub(crate) fn uncollated_json_columns(statement: &Statement) -> Vec<ast::JsonTableNamedColumn> {
     let mut walk = Walk::default();
     walk.statement(statement, &Env::default());
@@ -1360,16 +1360,12 @@ impl Walk {
             }
             TableFactor::Derived { subquery, .. } => self.query(subquery, env),
             TableFactor::NestedJoin { table_with_joins, .. } => self.items(table_with_joins, env, on),
-            TableFactor::JsonTable { json_expr, columns, alias, .. } => {
-                let reylos = |name: &str| name.starts_with("reylo.");
-                let expanded = alias.as_ref().is_some_and(|a| reylos(&a.name.value)) || columns.iter().any(|c| matches!(c, ast::JsonTableColumn::ForOrdinality(n) if reylos(&n.value)));
-                if !expanded {
-                    let mut named = Vec::new();
-                    named_columns(columns, &mut named);
-                    use ast::DataType as T;
-                    let text = |t: &T| matches!(t, T::Char(_) | T::Character(_) | T::Varchar(_) | T::CharVarying(_) | T::CharacterVarying(_) | T::Text | T::TinyText | T::MediumText | T::LongText);
-                    self.uncollated.extend(named.into_iter().filter(|c| text(&c.r#type) && c.character_set.is_none() && c.collation.is_none()).cloned());
-                }
+            TableFactor::JsonTable { json_expr, columns, .. } => {
+                let mut named = Vec::new();
+                named_columns(columns, &mut named);
+                use ast::DataType as T;
+                let text = |t: &T| matches!(t, T::Char(_) | T::Character(_) | T::Varchar(_) | T::CharVarying(_) | T::CharacterVarying(_) | T::Text | T::TinyText | T::MediumText | T::LongText);
+                self.uncollated.extend(named.into_iter().filter(|c| text(&c.r#type) && c.character_set.is_none() && c.collation.is_none()).cloned());
                 self.expr(json_expr, env)
             }
             TableFactor::TableFunction { expr, .. } => self.expr(expr, env),
