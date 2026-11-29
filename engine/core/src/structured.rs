@@ -1308,11 +1308,13 @@ fn text_member(m: &Member) -> bool {
     m.schema.is_none() && matches!(base, "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set")
 }
 
-/// Whether a member's MySQL type is a character type and its length alone: `varchar(40)`, `text`.
+/// Whether a member is text whose type is its name and its parenthesized length or labels alone:
+/// `varchar(40)`, `text`, `enum('ready','done')`, never one that names its character set.
 fn bare_text(m: &Member) -> bool {
     let t = mysql_type(&m.ty);
-    let Some(rest) = ["char", "varchar", "tinytext", "text", "mediumtext", "longtext"].iter().find_map(|base| t.strip_prefix(base)) else { return false };
-    m.schema.is_none() && (rest.is_empty() || rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    let base = t.split(|c: char| c == '(' || c == ' ').next().unwrap_or("");
+    let rest = &t[base.len()..];
+    text_member(m) && (rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')')))
 }
 
 /// What the expansion writes for `found`, standing where the author put it.
@@ -2596,10 +2598,13 @@ mod tests {
             my(&mysql_8()),
             "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) COLLATE utf8mb4_0900_ai_ci PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
         );
-        // A member whose type names its own character set keeps its column as written.
-        let own = "select r.name from :p::rows(name varchar(40) character set latin1 not null) r";
+        // A member whose type names its own character set keeps its column as written, and labels
+        // take the collation as a length does.
+        let own = "select r.name from :p::rows(name varchar(40) character set latin1 not null, status enum('ready','done') not null, tags set('a','b'), label enum('x') character set latin1) r";
         let own = expand(own, find(own, Dialect::Mysql, &mysql_8()).unwrap(), Dialect::Mysql, &mysql_8()).sql;
-        assert!(own.contains("`name` varchar(40) character set latin1 PATH"), "{own}");
+        for column in ["`name` varchar(40) character set latin1 PATH", "`status` enum('ready','done') COLLATE utf8mb4_0900_ai_ci PATH", "`tags` set('a','b') COLLATE utf8mb4_0900_ai_ci PATH", "`label` enum('x') character set latin1 PATH"] {
+            assert!(own.contains(column), "{column} in {own}");
+        }
         // Without the collation (a server that did not say), the column as it is.
         assert!(my(&Server::default()).contains("(SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`x` AS `x`, "));
         // MariaDB compares its JSON_TABLE's text with any column already, and reads a JSON null as SQL NULL.

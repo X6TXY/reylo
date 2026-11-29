@@ -11,4 +11,4 @@
 -- (`union_names`).
 create table users (id int primary key, name varchar(40) not null, tag varchar(20), code varchar(20) collate utf8mb4_bin, legacy varchar(20) collate utf8mb4_unicode_ci);
 create table posts (id int primary key, title text not null);
-create table notes (id int primary key, body text not null);
+create table notes (id int primary key, body text not null, status enum('ready','done') not null default 'ready');

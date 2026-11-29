@@ -8,6 +8,7 @@ number_column.sql: many (ids: json {"type":"array","items":{"type":"integer"}}) 
 other_collation.sql: many (codes: json {"type":"array","items":{"type":"string"}}) -> { id: int }
 own_charset.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> { id: int }
 row_upsert.sql: none (n: { id: int, body: text }) -> {  }
+row_upsert_enum.sql: none (n: { id: int, body: text, status: varchar }) -> {  }
 rows_own_charset.sql: many (names: ({ name: varchar })[]) -> { name: varchar? }
 rows_parameter.sql: many (names: ({ name: varchar })[]) -> { id: int }
 shape.sql: many (d: json {"type":"array","items":{"type":"string"}}) -> { o: json { n: text? } }
