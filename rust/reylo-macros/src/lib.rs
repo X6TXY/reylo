@@ -86,6 +86,7 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
 /// a migration. Cargo watches no directory for a macro, so a file added where no lock lists the
 /// migrations, or a lock or `schema.sql` made after the build, needs the build script line the
 /// docs give (`cargo:rerun-if-changed=reylo/migrations`).
+#[cfg(feature = "migrate")]
 #[proc_macro]
 pub fn migrate(input: TokenStream) -> TokenStream {
     if !input.is_empty() {
@@ -95,6 +96,7 @@ pub fn migrate(input: TokenStream) -> TokenStream {
     migrations().unwrap_or_else(|e| e.to_compile_error()).into()
 }
 
+#[cfg(feature = "migrate")]
 fn migrations() -> syn::Result<TokenStream2> {
     let span = proc_macro2::Span::call_site();
     let manifest = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| syn::Error::new(span, "CARGO_MANIFEST_DIR is not set"))?;
@@ -108,30 +110,48 @@ fn migrations() -> syn::Result<TokenStream2> {
     };
     let mut files: Vec<(String, std::path::PathBuf)> = entries.filter_map(Result::ok).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).filter(|(name, _)| !name.starts_with('.')).collect();
     files.sort();
-    // Each migration with its text; any other entry, a directory among them, by its name alone,
-    // which deploy and status name as a stray, as they do on the command line.
-    let files = files.iter().map(|(name, path)| {
+    // Each file is read once, and its text compiled in as it was read, so that what the build holds
+    // is the text its facts were read from; `include_str!` beside it only has Cargo build again when
+    // the file changes.
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).map_err(|e| syn::Error::new(span, format!("{} can't be read: {e}", path.display())));
+    let mut tracked = Vec::new();
+    let mut held: Vec<(String, String)> = Vec::new();
+    for (name, path) in &files {
+        // Each migration with its text; any other entry, a directory among them, by its name alone,
+        // which deploy and status name as a stray, as they do on the command line.
         if name.ends_with(".sql") && path.is_file() {
-            let path = path.to_string_lossy();
-            quote!((#name, ::core::include_str!(#path)))
+            tracked.push(path.to_string_lossy().into_owned());
+            held.push((name.clone(), read(path)?));
         } else {
-            quote!((#name, ""))
+            held.push((name.clone(), String::new()));
         }
-    });
-    let included = |path: std::path::PathBuf| {
-        if path.is_file() {
-            let path = path.to_string_lossy().into_owned();
-            quote!(::core::option::Option::Some(::core::include_str!(#path)))
-        } else {
-            quote!(::core::option::Option::None)
-        }
-    };
+    }
     if let Some(error) = reylo_build::analysis::old_lock(&home, &shown) {
         return Err(syn::Error::new(span, error));
     }
-    let lock = included(home.join("reylo.lock"));
-    let schema = included(home.join("schema.sql"));
-    Ok(quote!(::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema)))
+    let mut optional = |path: std::path::PathBuf| -> syn::Result<Option<String>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        tracked.push(path.to_string_lossy().into_owned());
+        read(&path).map(Some)
+    };
+    let lock = optional(home.join("reylo.lock"))?;
+    let schema = optional(home.join("schema.sql"))?;
+    // What each dialect the crate runs on reads of each text the build holds, with the parser the
+    // command line reads them with, which the deploy, built without it, holds them to.
+    let dialects: Vec<reylo_migrate::Dialect> = [(cfg!(feature = "postgres"), reylo_migrate::Dialect::Postgres), (cfg!(feature = "mysql"), reylo_migrate::Dialect::Mysql), (cfg!(feature = "sqlite"), reylo_migrate::Dialect::Sqlite)].into_iter().filter_map(|(on, d)| on.then_some(d)).collect();
+    let facts = reylo_migrate::facts::written(held.iter().map(|(_, text)| text.as_str()).chain(schema.as_deref()), &dialects);
+    let files = held.iter().map(|(name, text)| quote!((#name, #text)));
+    let some = |text: &Option<String>| match text {
+        Some(text) => quote!(::core::option::Option::Some(#text)),
+        None => quote!(::core::option::Option::None),
+    };
+    let (lock, schema) = (some(&lock), some(&schema));
+    Ok(quote!({
+        #(const _: &str = ::core::include_str!(#tracked);)*
+        ::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema, #facts)
+    }))
 }
 
 /// The files a statement's types depend on beside it: the project's `schema.sql` and lock, and its

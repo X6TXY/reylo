@@ -47,7 +47,7 @@ default = ["sqlx_0_9", "postgres", "migrate"]
 sqlx_0_9 = ["dep:sqlx"]
 sqlx_0_8 = ["dep:sqlx08"]
 # `reylo::migrate!()`, which runs the project's migrations from the app.
-migrate = ["dep:reylo-migrate"]
+migrate = ["dep:reylo-migrate", "reylo-macros/migrate"]
 # The databases the queries run on: each turns on sqlx's driver for it, and the macro's engine and
 # client for it. SQLite is on sqlx 0.9 alone, since sqlx 0.8's SQLite links an older libsqlite3-sys
 # than the one the macro's own SQLite client takes, and Cargo builds one per project.

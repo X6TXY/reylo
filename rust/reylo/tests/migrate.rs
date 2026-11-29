@@ -112,7 +112,9 @@ impl Project {
         names.sort();
         let files: Vec<(&'static str, &'static str)> = names.into_iter().map(|name| (leak(name.clone()), leak(std::fs::read_to_string(self.dir.join("reylo/migrations").join(&name)).unwrap()))).collect();
         let lock = std::fs::read_to_string(self.dir.join("reylo").join(reylo_migrate::lock::LOCK)).ok().map(leak);
-        Migrator::__new("reylo", Box::leak(files.into_boxed_slice()), lock, None)
+        let schema = std::fs::read_to_string(self.dir.join("reylo/schema.sql")).ok().map(leak);
+        let facts = leak(reylo_migrate::facts::written(files.iter().map(|(_, text)| *text).chain(schema), &[reylo_migrate::Dialect::of_url(&self.url).unwrap()]));
+        Migrator::__new("reylo", Box::leak(files.into_boxed_slice()), lock, schema, facts)
     }
 
     fn options(&self) -> reylo_migrate::Options {
@@ -207,6 +209,28 @@ async fn scenario<DB: reylo::migrate::Database>(p: &Project, pool: impl AsyncFn(
     free.write("20260102120000_late.sql", "create table late (id int primary key);\n");
     let late = free.migrator().run(&pooled).await.unwrap_err();
     assert!(late.problems().iter().any(|problem| problem.code == "late-migration-unchecked"), "{late}");
+
+    // A migration a shadow can't replay, and a schema.sql: the app holds what the command line's
+    // parser read of each, so its deploy and its status refuse them as the command line's do.
+    let reaching = p.beside().await;
+    let (reach, schema) = match reylo_migrate::Dialect::of_url(&reaching.url).unwrap() {
+        reylo_migrate::Dialect::Postgres => ("create role reylo_never_made;\n", "create table notes (id int);\ngrant connect on database postgres to public;\n"),
+        reylo_migrate::Dialect::Mysql => ("drop table if exists notes, elsewhere.notes;\n", "create table notes (id int);\ncreate table elsewhere.notes (id int);\n"),
+        reylo_migrate::Dialect::Sqlite => ("attach 'elsewhere.db' as elsewhere;\n", "create table notes (id int);\nattach 'elsewhere.db' as elsewhere;\n"),
+    };
+    reaching.write("20260104000000_reach.sql", reach);
+    reaching.lock();
+    let refused = reaching.migrator().run(&pool(&reaching).await).await.unwrap_err();
+    assert!(refused.problems().iter().any(|problem| problem.code == "not-replayable") && refused.applied().is_empty(), "{refused}");
+    let (code, out) = reaching.cli(true).await;
+    assert!(code != 0 && out.contains("can't be replayed in a shadow database"), "{out}");
+    std::fs::remove_file(reaching.dir.join("reylo/migrations/20260104000000_reach.sql")).unwrap();
+    reaching.lock();
+    std::fs::write(reaching.dir.join("reylo/schema.sql"), schema).unwrap();
+    let status = reaching.migrator().status(&pool(&reaching).await).await.unwrap();
+    assert!(!status.is_current() && status.problems().iter().any(|problem| problem.code == "not-replayable"), "{status}");
+    let (code, out) = reaching.cli(false).await;
+    assert!(code != 0 && out.contains("can't be replayed in a shadow database"), "{out}");
 
     // A migration edited since the database ran it, relocked: refused, running nothing.
     p.write(NAMES[0], &std::fs::read_to_string(p.dir.join("reylo/migrations").join(NAMES[0])).unwrap().replace("not null", "not null default 'x'"));

@@ -579,167 +579,27 @@ pub fn unlocks_tables(statement: &Statement) -> bool {
     MYSQL_UNLOCK.is_match(&head(statement, 2))
 }
 
-/// The words a table's (or routine's) name follows, so that `<word> a.b` names the database `a`:
-/// MySQL's `truncate` needs no `table`, `call` names a procedure, and `to` a table's new name
-/// (`rename table … to`, `alter table … rename to`). `on` names a table only in `create index
-/// … on` and `create trigger … on`, and `like` only in `create table … like`; elsewhere `on a.b` is a
-/// join's condition and `like a.b` a comparison. `insert` and `replace` take theirs after their
-/// modifiers, where `into` is optional, and `rename table` after each comma too.
-const OBJECT_KEYWORDS: &[&str] = &["TABLE", "INTO", "FROM", "JOIN", "UPDATE", "VIEW", "TRIGGER", "PROCEDURE", "FUNCTION", "EVENT", "REFERENCES", "EXISTS", "INDEX", "TRUNCATE", "CALL", "TO"];
-const INSERT_MODIFIERS: &[&str] = &["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE"];
-
-re!(PG_ROLE, r"^(CREATE|ALTER|DROP) (ROLE|USER|GROUP)\b");
-re!(PG_SERVER, r"^(CREATE|ALTER|DROP) (DATABASE|TABLESPACE|SUBSCRIPTION)\b|^ALTER SYSTEM\b");
-re!(PG_OWNED, r"^(REASSIGN|DROP) OWNED\b");
-re!(PG_LABEL, r"^(COMMENT|SECURITY LABEL)\b");
-re!(PG_LABEL_SERVER, r"\bON (ROLE|DATABASE|TABLESPACE)\b");
-re!(GRANT, r"^(GRANT|REVOKE)\b");
-re!(PG_GRANT_SERVER, r"\bON (DATABASE|TABLESPACE|PARAMETER)\b");
-re!(MYSQL_ACCOUNT, r"^(CREATE|ALTER|DROP|RENAME) (USER|ROLE)\b|^SET (DEFAULT ROLE|PASSWORD)\b");
-re!(MYSQL_SERVER, r"^(CREATE|ALTER|DROP) (DATABASE|SCHEMA|SERVER|TABLESPACE|LOGFILE|RESOURCE)\b");
-re!(MYSQL_ELSEWHERE, r"^(USE|INSTALL|UNINSTALL|FLUSH|KILL|PURGE|SHUTDOWN|RESTART|CHANGE)\b");
-
-/// Why replaying the statement in a shadow database would reach past the shadow, or None. A shadow
-/// is a scratch database on the target's own server, so a statement that changes the server itself
-/// (a role, a database, a tablespace, a server setting) or, on MySQL, names a database runs against
-/// the real one: `create role` in a shadow makes the role the target's migration then fails to
-/// create, and `create table app.users` writes into `app`. Each statement is read by its own words,
-/// so code that runs inside a `do` block or a function is not checked. With why, what to do instead,
-/// where why doesn't say.
-pub fn escapes_shadow(statement: &Statement, dialect: Dialect) -> Option<(String, Option<&'static str>)> {
-    let h = head(statement, 8);
-    let words: Vec<String> = statement.tokens.iter().map(|t| if t.kind == TokenKind::Word { t.text.to_ascii_uppercase() } else { t.text.clone() }).collect();
-    match dialect {
-        Dialect::Postgres => {
-            // A user mapping is the database's, as its server is.
-            if PG_ROLE.is_match(&h) && !h.split(' ').nth(2).is_some_and(|w| w == "MAPPING") {
-                return Some(("it changes a role, which belongs to the server".into(), Some(PG_ROLE_INSTEAD)));
-            }
-            if PG_SERVER.is_match(&h) {
-                return Some(("it changes the server itself (a database, a tablespace, a subscription or a server setting)".into(), Some(SERVER_INSTEAD)));
-            }
-            if PG_OWNED.is_match(&h) {
-                return Some(("it acts on everything a role owns".into(), Some(SERVER_INSTEAD)));
-            }
-            if PG_LABEL.is_match(&h) && PG_LABEL_SERVER.is_match(&words.join(" ")) {
-                return Some(("it labels a role, a database or a tablespace, which belong to the server".into(), Some(PG_ROLE_INSTEAD)));
-            }
-            if GRANT.is_match(&h) && !words.iter().any(|w| w == "ON") {
-                return Some(("it grants or revokes a role, which belongs to the server".into(), Some(PG_ROLE_INSTEAD)));
-            }
-            if GRANT.is_match(&h) && PG_GRANT_SERVER.is_match(&words.join(" ")) {
-                return Some(("it grants or revokes a privilege on a database, a tablespace or a setting, which belong to the server".into(), Some(PG_ROLE_INSTEAD)));
-            }
-            None
-        }
-        Dialect::Mysql => {
-            if MYSQL_ACCOUNT.is_match(&h) {
-                return Some(("it changes an account, which belongs to the server".into(), Some(SERVER_INSTEAD)));
-            }
-            if GRANT.is_match(&h) {
-                return mysql_grant_reach(&words, statement);
-            }
-            if MYSQL_SERVER.is_match(&h) {
-                return Some(("it changes the server itself".into(), Some(SERVER_INSTEAD)));
-            }
-            if sets_server(statement) {
-                return Some(("it changes a server setting".into(), Some(SERVER_INSTEAD)));
-            }
-            if MYSQL_ELSEWHERE.is_match(&h) {
-                return Some(("it acts on the server or another database".into(), Some(SERVER_INSTEAD)));
-            }
-            let t = &statement.tokens;
-            let created = |w: &str| words.first().is_some_and(|f| f == "CREATE") && words.iter().take(6).any(|x| x == w);
-            let renames = words.first().is_some_and(|f| f == "RENAME");
-            let first_on = words.iter().position(|w| w == "ON");
-            let first_like = words.iter().position(|w| w == "LIKE");
-            // `insert` and `replace` take their table after their modifiers, where `into` is optional.
-            let target = matches!(words.first().map(String::as_str), Some("INSERT" | "REPLACE"))
-                .then(|| (1..t.len()).find(|&j| !INSERT_MODIFIERS.contains(&words[j].as_str())))
-                .flatten()
-                .map(|j| if words[j] == "INTO" { j + 1 } else { j });
-            // The function each token is an argument of, innermost: `from` inside `extract(year from
-            // e.at)`, `trim(… from …)` and `substring(… from …)` takes a value, never a table.
-            let mut calls: Vec<Option<&str>> = Vec::new();
-            let mut call_of: Vec<Option<&str>> = Vec::with_capacity(t.len());
-            let value_from = |call_of: &[Option<&str>], k: usize| words[k] == "FROM" && call_of[k].is_some_and(|f| matches!(f, "EXTRACT" | "TRIM" | "SUBSTRING" | "SUBSTR" | "MID"));
-            for k in 0..t.len() {
-                call_of.push(calls.last().copied().flatten());
-                match words[k].as_str() {
-                    "(" if k > 0 && t[k - 1].kind == TokenKind::Word => {
-                        // A word in a table's place is no function, whatever its name: `insert into
-                        // trim (…)` names a table `trim`, as `insert ignore trim (…)` and `app.trim
-                        // (…)` do. A value's `from` is no table's place.
-                        let table = Some(k - 1) == target || (k > 1 && (words[k - 2] == "." || (OBJECT_KEYWORDS.contains(&words[k - 2].as_str()) && !value_from(&call_of, k - 2))));
-                        calls.push((!table).then(|| words[k - 1].as_str()));
-                    }
-                    "(" => calls.push(None),
-                    ")" => drop(calls.pop()),
-                    _ => {}
-                }
-            }
-            for k in 0..t.len() {
-                if value_from(&call_of, k) {
-                    continue;
-                }
-                let names_table = OBJECT_KEYWORDS.contains(&words[k].as_str())
-                    || (Some(k) == first_on && (created("INDEX") || created("TRIGGER")))
-                    || (Some(k) == first_like && created("TABLE"))
-                    || (renames && words[k] == ",");
-                // `insert` and `replace` as statements, not as the functions of those names.
-                let inserts = (k == 0 && matches!(words[k].as_str(), "INSERT" | "REPLACE")).then(|| (k + 1..t.len()).find(|&j| !INSERT_MODIFIERS.contains(&words[j].as_str())));
-                let at = match inserts {
-                    Some(at) => at,
-                    None if names_table => Some(k + 1),
-                    None => None,
-                };
-                let Some(at) = at else { continue };
-                let name = |x: Option<&Token>| x.is_some_and(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted));
-                if name(t.get(at)) && t.get(at + 1).is_some_and(|d| d.text == ".") && name(t.get(at + 2)) {
-                    return Some((format!("it names the database {}: in a shadow it would reach that database itself, so leave names unqualified", t[at].text), None));
-                }
-                if let Some(database) = qualified_at(t, at) {
-                    return Some((format!("it names the database {database}: in a shadow it would reach that database itself, so leave names unqualified"), None));
-                }
-            }
-            None
-        }
-        Dialect::Sqlite => {
-            if h.starts_with("ATTACH") || h.starts_with("DETACH") {
-                return Some(("it attaches another database file".into(), Some("Attach it on the connection that reads it, outside the migrations.")));
-            }
-            None
+/// The versions of MySQL server that read `sql` differently, as the parser takes a server's
+/// version: one that runs every executable comment, then one just older than each version a
+/// comment asks for ([`servers`]). A comment's version is read both as five digits and as six,
+/// MySQL's two readings of it, so that no reading is left out.
+pub(crate) fn mysql_versions(sql: &str) -> Vec<u32> {
+    let b = sql.as_bytes();
+    let mut versions: Vec<u32> = Vec::new();
+    for (at, _) in sql.match_indices("/*!") {
+        let digits: Vec<u32> = b[at + 3..].iter().take(6).take_while(|c| c.is_ascii_digit()).map(|c| u32::from(c - b'0')).collect();
+        for n in [5, 6].into_iter().filter(|n| digits.len() >= *n) {
+            versions.push(digits[..n].iter().fold(0, |v, d| v * 10 + d).saturating_sub(1));
         }
     }
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    versions.dedup();
+    std::iter::once(u32::MAX).chain(versions).collect()
 }
 
-/// What to do with a statement of the server's setup: a role, a database, a server setting.
-const SERVER_INSTEAD: &str = "Run it outside the migrations, with the server's setup.";
-
-/// What to do with a role, or a grant of one: a `do` block's code isn't checked, but runs in every
-/// shadow, on the target's own server unless `shadow_url` names another, so a dry run would change
-/// the target's roles.
-const PG_ROLE_INSTEAD: &str = "Run it outside the migrations, with the server's setup. Reylo doesn't check inside a do block, but every shadow runs one on its server, the database's own unless shadow_url names another.";
-
-/// A statement a shadow can't replay.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unreplayable {
-    /// The statement on one line, as [`quoted`] shows it.
-    pub statement: String,
-    /// Why it would reach past the shadow, as a clause: "it grants or revokes a role, …".
-    pub why: String,
-    /// What to do instead, where why doesn't say.
-    pub instead: Option<&'static str>,
-}
-
-/// The first statement of `sql` that would reach past a shadow, however a server reads it.
-pub fn unreplayable(sql: &str, dialect: Dialect) -> Option<Unreplayable> {
-    read_every_way(sql, dialect).iter().flatten().find_map(|s| escapes_shadow(s, dialect).map(|(why, instead)| Unreplayable { statement: quoted(s), why, instead }))
-}
-
-/// The same, as one line: the statement, then why.
-pub fn shadow_problem(sql: &str, dialect: Dialect) -> Option<String> {
-    unreplayable(sql, dialect).map(|u| format!("{}: {}", u.statement, u.why))
+/// A statement's text on one line, as [`quoted`] shows it.
+pub fn shown(text: &str, dialect: Dialect) -> String {
+    quoted(&Statement { text: text.to_string(), tokens: tokenize(text, dialect) })
 }
 
 /// The statement on one line, as written but for its spacing, its first 16 tokens of a long one,
@@ -763,64 +623,6 @@ pub fn quoted(statement: &Statement) -> String {
         out.push_str(" …");
     }
     out
-}
-
-/// Whether the MySQL file grants or revokes a privilege on one of the database's objects.
-pub fn grants_on_objects(sql: &str) -> bool {
-    split_statements(sql, Dialect::Mysql).iter().any(|s| {
-        let words: Vec<String> = s.tokens.iter().map(|t| if t.kind == TokenKind::Word { t.text.to_ascii_uppercase() } else { t.text.clone() }).collect();
-        GRANT.is_match(&head(s, 1)) && mysql_grant_reach(&words, s).is_none()
-    })
-}
-
-/// Why a MySQL `grant` or `revoke` reaches past the database, or None for one on a table, a view,
-/// a column or a routine of its own, which the database keeps (`grant select on users to …`). A
-/// role's grant, a proxy's, and a privilege on every database or the server are the server's;
-/// `on app.users` names a database, and `on *` stands for the whole database, which is no object a
-/// schema holds. With what to do instead, as [`escapes_shadow`] gives it.
-fn mysql_grant_reach(words: &[String], statement: &Statement) -> Option<(String, Option<&'static str>)> {
-    let Some(on) = words.iter().position(|w| w == "ON") else { return Some(("it grants or revokes a role, which belongs to the server".into(), Some(SERVER_INSTEAD))) };
-    if words[..on].iter().any(|w| w == "PROXY") {
-        return Some(("it grants or revokes a proxy, which belongs to the server".into(), Some(SERVER_INSTEAD)));
-    }
-    let at = on + 1 + usize::from(words.get(on + 1).is_some_and(|w| matches!(w.as_str(), "TABLE" | "FUNCTION" | "PROCEDURE")));
-    let t = &statement.tokens;
-    if words.get(at).is_some_and(|w| w == "*") || words.get(at + 2).is_some_and(|w| w == "*") {
-        return Some(("it grants or revokes a privilege on a whole database or the server, which belong to the server: grant on a table, a column or a routine".into(), None));
-    }
-    if t.get(at + 1).is_some_and(|d| d.text == ".") {
-        return Some((format!("it names the database {}: in a shadow it would reach that database itself, so leave names unqualified", t[at].text), None));
-    }
-    if let Some(database) = qualified_at(t, at) {
-        return Some((format!("it names the database {database}: in a shadow it would reach that database itself, so leave names unqualified"), None));
-    }
-    None
-}
-
-/// The database the name written from token `at` names, where it is qualified: the name is the
-/// tokens side by side from there, since one MySQL reads as a name may lex as several (`123app`
-/// as a number, `123é` as a number and a word), and a dot between them outside backticks
-/// qualifies it.
-fn qualified_at(t: &[Token], at: usize) -> Option<String> {
-    let mut text = String::new();
-    let mut next = at;
-    while next < t.len() {
-        if (next > at && t[next - 1].end != t[next].start) || matches!(t[next].text.as_str(), "(" | ")" | "," | ";" | ".") {
-            break;
-        }
-        text.push_str(&t[next].text);
-        next += 1;
-    }
-    let mut quoted = false;
-    for (i, c) in text.char_indices() {
-        match c {
-            '`' => quoted = !quoted,
-            '.' if !quoted && i > 0 => return Some(text[..i].to_string()),
-            _ => {}
-        }
-    }
-    // Or a dot after it, with space between (`123é . users`).
-    (!text.is_empty() && t.get(next).is_some_and(|d| d.text == ".")).then_some(text)
 }
 
 re!(DATA, r"^(INSERT|UPDATE|DELETE|MERGE|COPY|CALL|DO|SELECT|WITH|TRUNCATE|REPLACE|LOAD)\b");
@@ -963,12 +765,10 @@ mod tests {
         assert!(atomicity_problem("/*!99999 SELECT */ COMMIT", m).unwrap().contains("its own commit"));
         // Older servers run USE app, which leaves the shadow and commits nothing it ran after.
         let used = "/*!99999 SELECT */ USE app; DELETE FROM t;";
-        assert!(shadow_problem(used, m).unwrap().contains("another database"));
         assert!(atomicity_problem(used, m).is_some());
         // A version every server reaches is still held to both readings, with it and without it.
         assert!(atomicity_problem("/*!50001 COMMIT */", m).is_some());
         assert!(atomicity_problem("/*!50001 CREATE TABLE t (id int) */; INSERT INTO t VALUES (1)", m).is_some());
-        assert!(shadow_problem("/*!50001 USE app */", m).is_some());
         assert_eq!(atomicity_problem("/*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50001 VIEW v AS select 1 */", m), None);
         assert!(runs_alone("/*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50001 VIEW v AS select 1 */", m));
         // An empty reading runs nothing, and is no problem.
@@ -976,9 +776,6 @@ mod tests {
         assert!(!runs_alone("/*!99999 select 1 */", m));
         // Two versions: a server between them runs the middle reading, COMMIT alone.
         assert!(atomicity_problem("/*!90000 SELECT 1, */ /*!50001 COMMIT */", m).unwrap().contains("its own commit"));
-        assert!(shadow_problem("/*!90000 SELECT */ /*!50001 USE app */", m).is_some());
-        // No server runs a newer comment's text without an older one's: USE app is never read alone.
-        assert_eq!(shadow_problem("/*!50001 SELECT */ /*!90000 USE app */", m), None);
         // A procedure's body on new servers, two inserts on older ones: alone on one, several on the other.
         let body = "/*!90000 CREATE PROCEDURE p() BEGIN */ INSERT INTO b VALUES (1); INSERT INTO b VALUES (2) /*!90000 ; END */";
         assert!(atomicity_problem(body, m).unwrap().contains("several statements on others"));
@@ -1000,12 +797,10 @@ mod tests {
         let commit = |sql: &str| atomicity_problem(sql, m).is_some_and(|p| p.contains("its own commit"));
         // A server older than 99999 skips each comment to its `*/` without reading a `#`, a `-- ` or
         // a quote inside it, and runs what follows.
-        assert!(shadow_problem("/*!99999 # */ USE app;", m).is_some());
         assert!(commit("SELECT 1 /*!99999 # */; COMMIT;\nSELECT 2;"));
         assert!(commit("SELECT 1 /*!99999 ' */; COMMIT; -- '\nSELECT 2;"));
         let five = "/*!99999 # */ USE app;\nSELECT 1 /*!99999 # */; COMMIT;\nSELECT 2;\nSELECT 1 /*!99999 ' */; COMMIT; -- '\nSELECT 2;";
-        assert!(shadow_problem(five, m).is_some() && atomicity_problem(five, m).is_some());
-        assert!(shadow_problem("/*!99999 -- */ USE app;", m).is_some());
+        assert!(atomicity_problem(five, m).is_some());
         assert!(commit("SELECT 1 /*!99999 -- */; COMMIT;\nSELECT 2;"));
         assert!(commit("SELECT 1 /*!99999 -- ' */; COMMIT; -- '\nSELECT 2;"));
         assert!(commit("SELECT 1 /*!99999 `*/; COMMIT; -- `\nSELECT 2"));
@@ -1052,96 +847,4 @@ mod tests {
         assert!(atomicity_problem("lock tables users write;\nunlock tables;", Dialect::Mysql).is_some());
     }
 
-    #[test]
-    fn refuses_what_reaches_past_a_shadow() {
-        assert!(shadow_problem("create role app", Dialect::Postgres).is_some());
-        assert!(shadow_problem("grant app to bob", Dialect::Postgres).is_some());
-        // The statement whole, on one line, with what to do instead.
-        let grant = unreplayable("grant app\n  to bob;", Dialect::Postgres).unwrap();
-        assert_eq!(grant.statement, "grant app to bob");
-        assert_eq!(grant.instead, Some(PG_ROLE_INSTEAD));
-        assert_eq!(unreplayable("create database app", Dialect::Postgres).unwrap().instead, Some(SERVER_INSTEAD));
-        assert_eq!(unreplayable("create table app.t (id int)", Dialect::Mysql).unwrap().instead, None);
-        // Never a string, which may hold a password, and never past a long statement's first 16 tokens.
-        assert_eq!(shadow_problem("create role app login password 'secret'", Dialect::Postgres).unwrap(), "create role app login password …: it changes a role, which belongs to the server");
-        assert_eq!(unreplayable("alter subscription s connection 'host=db password=secret'", Dialect::Postgres).unwrap().statement, "alter subscription s connection …");
-        // Nor what follows the word a password comes after, however the lexer read the string.
-        assert_eq!(unreplayable(r"create role app password 'a\'b secret'", Dialect::Postgres).unwrap().statement, "create role app password …");
-        assert_eq!(unreplayable("create role app password $é$secret$é$ login", Dialect::Postgres).unwrap().statement, "create role app password …");
-        assert_eq!(split_statements("create role app password $é$sec;ret$é$; select 1", Dialect::Postgres).len(), 2);
-        assert_eq!(unreplayable("create user 'r'@'%' identified by 'secret'", Dialect::Mysql).unwrap().statement, "create user '…'@'…' identified …");
-        assert_eq!(unreplayable("grant app_role to 'r'@'%'", Dialect::Mysql).unwrap().statement, "grant app_role to '…'@'…'");
-        assert_eq!(unreplayable("create table app.t (a int, b int, c int, d int)", Dialect::Mysql).unwrap().statement, "create table app.t (a int, b int, c int, d …");
-        assert!(shadow_problem("create user bob", Dialect::Postgres).is_some());
-        assert_eq!(shadow_problem("create user mapping for current_user server s options (user 'u'); alter user mapping for public server s options (set user 'v'); drop user mapping for public server s", Dialect::Postgres), None);
-        assert_eq!(shadow_problem("grant select on a to app", Dialect::Postgres), None);
-        assert!(shadow_problem("create user 'reader'@'%'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("set password for 'reader'@'%' = 'x'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("set default role app_role to 'reader'@'%'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("grant app_role to 'reader'@'%'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("grant proxy on 'admin'@'%' to 'reader'@'%'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("grant select on *.* to 'reader'@'%'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("grant select on * to 'reader'@'%'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("grant select on app.* to 'reader'@'%'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("grant select on app.users to 'reader'@'%'", Dialect::Mysql).unwrap().contains("names the database app"));
-        assert!(shadow_problem("revoke execute on procedure app.p from 'reader'@'%'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("grant insert on 123app.users to 'reader'@'%'", Dialect::Mysql).unwrap().contains("names the database 123app"));
-        assert!(shadow_problem("revoke select on 123app.* from 'reader'@'%'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("create table 123app.users (id int)", Dialect::Mysql).unwrap().contains("names the database 123app"));
-        assert!(shadow_problem("grant insert on 123é.users to 'reader'@'%'", Dialect::Mysql).unwrap().contains("names the database 123é"));
-        assert!(shadow_problem("grant insert on 123é . users to 'reader'@'%'", Dialect::Mysql).unwrap().contains("names the database 123é"));
-        assert!(shadow_problem("grant insert on 123app . users to 'reader'@'%'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("create table 123é . t (id int)", Dialect::Mysql).is_some());
-        assert!(shadow_problem("grant insert on `app`.`users` to 'reader'@'%'", Dialect::Mysql).is_some());
-        assert!(shadow_problem("insert into 123é.t values (1)", Dialect::Mysql).is_some());
-        assert_eq!(shadow_problem("grant select on 123users to 'reader'@'%'; grant select on `a.b` to 'reader'@'%'; select 1.5e3, 2.5 from t; insert into t(a) values (1.5); call p(1.5)", Dialect::Mysql), None);
-        assert_eq!(shadow_problem("grant select, update (email) on users to 'reader'@'%' with grant option; grant execute on procedure p to reader; revoke select on table `users` from 'reader'@'%'", Dialect::Mysql), None);
-        assert!(grants_on_objects("create table t (id int); grant select on t to 'reader'@'%'"));
-        assert!(!grants_on_objects("create table grants (id int); insert into grants values (1)"));
-        assert!(shadow_problem("create table app.users (id int)", Dialect::Mysql).unwrap().contains("names the database app"));
-        assert_eq!(shadow_problem("create table users (id int)", Dialect::Mysql), None);
-        // A `from` that takes a value, not a table.
-        assert_eq!(shadow_problem("update events as e set y = extract (year from e.at), s = trim(leading 'x' from e.name), t = substring(e.name from 2) where e.id in (select id from events)", Dialect::Mysql), None);
-        assert!(shadow_problem("update events set y = (select max(x) from app.t)", Dialect::Mysql).is_some());
-        assert!(shadow_problem("insert into trim (select id from sample.source)", Dialect::Mysql).is_some());
-        assert!(shadow_problem("insert into trim ((select id from sample.source))", Dialect::Mysql).is_some());
-        assert!(shadow_problem("insert into trim ((select 1) union all select id from sample.source)", Dialect::Mysql).is_some());
-        assert!(shadow_problem("insert trim ((select 1) union all select id from sample.source)", Dialect::Mysql).is_some());
-        assert!(shadow_problem("insert into app.trim (select id from source)", Dialect::Mysql).is_some());
-        assert!(shadow_problem("insert ignore trim (select id from sample.source)", Dialect::Mysql).is_some());
-        assert!(shadow_problem("replace low_priority trim (select id from sample.source)", Dialect::Mysql).is_some());
-        assert_eq!(shadow_problem("update events as e set c = trim(leading 'x' from trim(leading 'y' from e.name))", Dialect::Mysql), None);
-        assert_eq!(shadow_problem("update events as e set cleaned = trim(('x') from e.name), c = trim((select 'x') from e.name)", Dialect::Mysql), None);
-        assert_eq!(shadow_problem("create view v as select u.email from users u left join posts p on p.user_id = u.id where u.name like p.title", Dialect::Mysql), None);
-        assert!(shadow_problem("create index i on app.users (email)", Dialect::Mysql).is_some());
-        assert!(shadow_problem("create trigger t before insert on app.users for each row set new.x = 1", Dialect::Mysql).is_some());
-        assert!(shadow_problem("create table t like app.users", Dialect::Mysql).is_some());
-        assert!(shadow_problem("attach 'x.db' as x", Dialect::Sqlite).is_some());
-        // A database named where no keyword before it says so.
-        assert!(shadow_problem("insert app.t values (1)", Dialect::Mysql).unwrap().contains("names the database app"));
-        assert!(shadow_problem("insert low_priority ignore app.t values (1)", Dialect::Mysql).is_some());
-        assert!(shadow_problem("replace app.t values (1)", Dialect::Mysql).is_some());
-        assert!(shadow_problem("truncate app.t", Dialect::Mysql).is_some());
-        assert!(shadow_problem("rename table x to app.y", Dialect::Mysql).is_some());
-        assert!(shadow_problem("rename table x to y, z to app.w", Dialect::Mysql).is_some());
-        assert!(shadow_problem("rename table x to y, app.z to w", Dialect::Mysql).is_some());
-        assert!(shadow_problem("alter table x rename to app.y", Dialect::Mysql).is_some());
-        assert!(shadow_problem("call app.p()", Dialect::Mysql).is_some());
-        assert!(shadow_problem("/*!50001 create table app.t (id int) */", Dialect::Mysql).is_some());
-        assert_eq!(shadow_problem("insert t values (1); replace into t values (2); truncate t; rename table x to y, z to w; call p(); select replace(a.b, 'x', 'y') from a", Dialect::Mysql), None);
-        // A setting of the server, in each scope and spelling, first or after another assignment.
-        for set in ["set global max_connections = 10", "set persist max_connections = 10", "set persist_only max_connections = 10", "set @@global.max_connections = 10", "SET @@PERSIST_ONLY.max_connections = 10", "set sql_mode = '', global max_connections = 10", "set @a = (select 1, 2), @@persist.max_connections = 10"] {
-            assert!(shadow_problem(set, Dialect::Mysql).is_some_and(|why| why.ends_with("it changes a server setting")), "{set}");
-            assert!(atomicity_problem(&format!("{set}; insert into a values (1)"), Dialect::Mysql).is_some(), "{set}");
-        }
-        // The session's own, a user variable of a scope's name, and a value that reads the server's.
-        for set in ["set session sql_mode = ''", "set @@session.sql_mode = ''", "set @global = 1", "set @a = @@global.max_connections", "set @a = if(@b, 1, 2), @c = 3", "set names utf8mb4"] {
-            assert_eq!(shadow_problem(set, Dialect::Mysql), None, "{set}");
-        }
-        // A server's database, tablespace or parameter, whose privileges belong to the server.
-        assert!(shadow_problem("grant connect on database app to reporting", Dialect::Postgres).is_some());
-        assert!(shadow_problem("revoke create on tablespace fast from app", Dialect::Postgres).is_some());
-        assert!(shadow_problem("grant set on parameter work_mem to app", Dialect::Postgres).is_some());
-        assert_eq!(shadow_problem("grant select on all tables in schema public to app", Dialect::Postgres), None);
-    }
 }

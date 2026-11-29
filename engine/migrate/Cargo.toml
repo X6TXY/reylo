@@ -21,14 +21,18 @@ default = ["cli"]
 # writes a migration from a change to schema.sql, over Postgres's parser. Without it, deploy and
 # status run on a database a host connects (`db::Session`), as a Rust app's `reylo::migrate!()` does,
 # and nothing else is built.
-cli = ["dep:reylo-engine", "dep:syntax", "dep:rusqlite", "dep:tokio-postgres", "dep:mysql_async", "dep:ureq", "dep:futures-util", "tokio/process", "tokio/io-util", "tokio/sync", "tokio/signal", "tokio/macros"]
+cli = ["parse", "dep:reylo-engine", "dep:rusqlite", "dep:tokio-postgres", "dep:mysql_async", "dep:ureq", "dep:futures-util", "tokio/process", "tokio/io-util", "tokio/sync", "tokio/signal", "tokio/macros"]
+# The dialects' parsers, which read what the commands need to know of a migration's text
+# (`facts`): `reylo::migrate!()` turns it on to read them when it compiles the migrations in, so
+# that a deploy built without it reads them there.
+parse = ["dep:syntax"]
 
 [dependencies]
 # Each dialect's lexical rules (`lexical`), which the statement splitter and the highlighter read.
 reylo-engine-core.workspace = true
 reylo-engine = { workspace = true, features = ["postgres", "mysql", "sqlite"], optional = true }
-# Postgres 18's parser (`reylo-sql`), which reads `schema.sql` for the text each object
-# was declared with.
+# Each dialect's parser (`reylo-sql`), which reads a migration's statements and `schema.sql`
+# for the text each object was declared with.
 syntax = { workspace = true, optional = true }
 regex = "1"
 serde = { version = "1", features = ["derive"] }

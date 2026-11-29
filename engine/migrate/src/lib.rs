@@ -7,7 +7,8 @@
 //! MySQL's DDL beside anything) is refused.
 //!
 //! Postgres, MySQL and SQLite, a libSQL server's (Turso's) among SQLite's (`libsql`). The commands are in `commands`; the comparator is `catalog`; the
-//! lexer that splits and classifies statements is `sql`; the connections and shadows are `db`; the
+//! lexer that splits and classifies statements is `sql`, and what only a parser reads of them is
+//! `facts` (what reaches past a shadow, `reach`); the connections and shadows are `db`; the
 //! replays the shadows run are `replay`, which the cache of what they reached (`cache`) shortens;
 //! `lock` is the project's lock file; `terminal` is the spinner and the SQL's colours an interactive
 //! terminal shows.
@@ -26,12 +27,15 @@ pub mod commands;
 pub mod db;
 #[cfg(feature = "cli")]
 pub mod diff;
+pub mod facts;
 pub mod libsql;
 #[cfg(feature = "cli")]
 pub mod libsql_local;
 pub mod lock;
 #[cfg(feature = "cli")]
 pub mod locks;
+#[cfg(feature = "parse")]
+pub mod reach;
 #[cfg(feature = "cli")]
 mod replay;
 pub mod sql;

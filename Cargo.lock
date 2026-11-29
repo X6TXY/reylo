@@ -2033,6 +2033,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "reylo-build",
+ "reylo-migrate",
  "serde_json",
  "syn 2.0.119",
 ]

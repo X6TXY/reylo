@@ -24,6 +24,9 @@ uuid = []
 rust_decimal = []
 bigdecimal = []
 pgvector = []
+# `migrate!()`, which compiles the project's migrations in with what each dialect's parser reads of
+# them.
+migrate = ["dep:reylo-migrate"]
 
 [dependencies]
 # The statement's analysis, and the module's items from it.
@@ -33,3 +36,6 @@ quote = "1"
 syn = { version = "2", features = ["full"] }
 # The analysis, as the engine writes it.
 serde_json = "1"
+# What each dialect's parser reads of a migration (`reylo_migrate::facts`), which `migrate!()`
+# compiles in beside its text, since the deploy it runs is built without the parsers.
+reylo-migrate = { workspace = true, features = ["parse"], optional = true }

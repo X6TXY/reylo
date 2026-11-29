@@ -20,7 +20,8 @@
 use regex::Regex;
 use reylo_migrate::catalog::{catalog, difference, unmodeled};
 use reylo_migrate::db::{with_database, Db};
-use reylo_migrate::sql::{runs_alone, shadow_problem};
+use reylo_migrate::reach::shadow_problem;
+use reylo_migrate::sql::runs_alone;
 use reylo_migrate::{diff, locks, Dialect};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

@@ -30,12 +30,15 @@ pub struct Migrator {
     files: &'static [(&'static str, &'static str)],
     lock: Option<&'static str>,
     schema: Option<&'static str>,
+    /// What each dialect's parser read of the migrations when the macro compiled them in, as JSON
+    /// (`reylo_migrate::facts`).
+    facts: &'static str,
 }
 
 impl Migrator {
     #[doc(hidden)]
-    pub const fn __new(home: &'static str, files: &'static [(&'static str, &'static str)], lock: Option<&'static str>, schema: Option<&'static str>) -> Migrator {
-        Migrator { home, files, lock, schema }
+    pub const fn __new(home: &'static str, files: &'static [(&'static str, &'static str)], lock: Option<&'static str>, schema: Option<&'static str>, facts: &'static str) -> Migrator {
+        Migrator { home, files, lock, schema, facts }
     }
 
     /// Runs `reylo migrate deploy` on the pool's database: each locked migration it hasn't run, in
@@ -106,6 +109,7 @@ impl Migrator {
                 files: self.files.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect(),
                 lock: self.lock.map(String::from),
                 schema: self.schema.map(String::from),
+                facts: reylo_migrate::facts::read(self.facts).map_err(|e| Error::new(format!("reylo::migrate!(): {e}")))?,
             })),
         };
         // A run holds a session, which a transaction pooler shares out: its lock would stay on

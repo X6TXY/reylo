@@ -38,6 +38,18 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+/// The plan from one database's schema to the other's, held to what a shadow reads of it: Reylo
+/// never refuses SQL it wrote itself as SQL it can't read, so each statement a plan holds must be
+/// one its reading of MySQL takes whole. (A plan to a schema that names another database names it
+/// too, as an oracle case's may.)
+async fn planned(from: &mut Db, to: &mut Db, alterer: &dyn diff::Alterer) -> diff::Plan {
+    let plan = diff::plan(&diff::mysql::read(from).await.unwrap(), &diff::mysql::read(to).await.unwrap(), alterer);
+    if let Some(u) = reylo_migrate::reach::unread(&plan.sql(), reylo_migrate::Dialect::Mysql) {
+        panic!("Reylo can't read the plan it wrote, at {}: {}\n{}", u.statement, u.why, plan.sql());
+    }
+    plan
+}
+
 /// Every table's row count.
 async fn counts(db: &mut Db) -> Vec<(String, String)> {
     let tables = db.rows("select table_name as t from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE' order by 1").await.unwrap();
@@ -121,7 +133,7 @@ fn row_problems(plan: &diff::Plan, before: &[(String, String)], after: &[(String
 async fn leg(db: &mut Db, like: &mut Db, alterer: &dyn diff::Alterer, changes: &[String]) -> Vec<String> {
     let before = counts(db).await;
     let rows_before = values(db).await;
-    let plan = diff::plan(&diff::mysql::read(db).await.unwrap(), &diff::mysql::read(like).await.unwrap(), alterer);
+    let plan = planned(db, like, alterer).await;
     let mut failed = None;
     for s in plan.runnable() {
         if let Err(e) = db.script(s).await {
@@ -135,7 +147,7 @@ async fn leg(db: &mut Db, like: &mut Db, alterer: &dyn diff::Alterer, changes: &
     let rows_after = if failed.is_none() { Some(values(db).await) } else { None };
     lines.extend(row_problems(&plan, &before, &counts(db).await, &rows_before, rows_after.as_ref(), changes));
     if failed.is_none() && only_a.is_empty() && only_b.is_empty() {
-        let again = diff::plan(&diff::mysql::read(db).await.unwrap(), &diff::mysql::read(like).await.unwrap(), alterer).sql();
+        let again = planned(db, like, alterer).await.sql();
         lines.extend(again.lines().map(|l| format!("again: {l}")));
     }
     if !lines.is_empty() {
@@ -221,7 +233,7 @@ async fn mysql() {
         let before = counts(&mut from).await;
         let rows_before = values(&mut from).await;
         let schema_before = catalog(&mut from).await.unwrap();
-        let plan = diff::plan(&diff::mysql::read(&mut from).await.unwrap(), &diff::mysql::read(&mut to).await.unwrap(), alterer);
+        let plan = planned(&mut from, &mut to, alterer).await;
         let text = plan.sql();
         let mut failed = None;
         for s in plan.runnable() {
@@ -263,7 +275,7 @@ async fn mysql() {
             continue;
         }
         let (only_a, only_b) = differences(&mut from, &mut to).await;
-        let again = diff::plan(&diff::mysql::read(&mut from).await.unwrap(), &diff::mysql::read(&mut to).await.unwrap(), alterer).sql();
+        let again = planned(&mut from, &mut to, alterer).await.sql();
         // Every table keeps its rows, and every column a table keeps its values, where neither the
         // plan (a partition or a column it says it loses, a narrowing) nor the case (`changes.txt`)
         // says the change rewrites them.
@@ -315,7 +327,7 @@ async fn mysql() {
             let mut ready = true;
             if !back_fails.is_empty() {
                 let (held, valued) = (counts(&mut from).await, values(&mut from).await);
-                let reverse = diff::plan(&diff::mysql::read(&mut from).await.unwrap(), &diff::mysql::read(&mut first).await.unwrap(), alterer);
+                let reverse = planned(&mut from, &mut first, alterer).await;
                 let mut failed = None;
                 for s in reverse.runnable() {
                     if let Err(e) = from.script(s).await {
@@ -402,7 +414,7 @@ async fn mysql_oracle_schemas() {
             let mut problems = Vec::new();
             for direction in ["from empty", "to empty"] {
                 let (from, to) = if direction == "from empty" { (&mut empty, &mut full) } else { (&mut full, &mut blank) };
-                let plan = diff::plan(&diff::mysql::read(from).await.unwrap(), &diff::mysql::read(to).await.unwrap(), &alterer);
+                let plan = planned(from, to, &alterer).await;
                 let mut failed = None;
                 for s in plan.runnable() {
                     if let Err(err) = from.script(s).await {
@@ -411,7 +423,7 @@ async fn mysql_oracle_schemas() {
                     }
                 }
                 let (only_a, only_b) = differences(from, to).await;
-                let again = diff::plan(&diff::mysql::read(from).await.unwrap(), &diff::mysql::read(to).await.unwrap(), &alterer).sql();
+                let again = planned(from, to, &alterer).await.sql();
                 if failed.is_some() || !only_a.is_empty() || !only_b.is_empty() || !again.is_empty() {
                     let mut lines: Vec<String> = failed.into_iter().map(|f| format!("  failed at {f}")).collect();
                     lines.extend(again.lines().map(|l| format!("  again: {l}")));
