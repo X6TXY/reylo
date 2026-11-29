@@ -48,13 +48,37 @@ pub mod turso;
 pub use commands::{create, db_introspect, db_push, db_push_watch, db_reset, db_wipe, deploy, dev, dry_run, dry_run_then, history_pull, history_push, init, lock_from_history, run_sql, status, Choices, Push};
 pub use commands::{deploy_on_host, status_on_host, Embedded, Options};
 
-/// What went wrong, as a sentence for the person running the command.
+/// What went wrong, as a sentence for the person running the command, with the database's own code
+/// for it where the database gave one: Postgres's SQLSTATE or MySQL's error number. A reader decides
+/// by the code, never by the message, which is for the person.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error(pub String);
+pub struct Error {
+    pub message: String,
+    pub code: Option<String>,
+}
+
+impl Error {
+    pub fn new(message: String) -> Error {
+        Error { message, code: None }
+    }
+
+    /// Whether the database gave up waiting for another session's lock: Postgres's
+    /// `lock_not_available` (55P03, at `lock_timeout`) or MySQL's `ER_LOCK_WAIT_TIMEOUT` (1205).
+    pub fn waited_for_a_lock(&self) -> bool {
+        matches!(self.code.as_deref(), Some("55P03" | "1205"))
+    }
+
+    /// Whether the database stopped a statement at a limit on its time: a lock waited for
+    /// ([`Error::waited_for_a_lock`]), Postgres's `statement_timeout` (`query_canceled`, 57014) or
+    /// MySQL's `MAX_EXECUTION_TIME` (`ER_QUERY_TIMEOUT`, 3024).
+    pub fn timed_out(&self) -> bool {
+        self.waited_for_a_lock() || matches!(self.code.as_deref(), Some("57014" | "3024"))
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -62,7 +86,7 @@ impl std::error::Error for Error {}
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Error(e.to_string())
+        Error::new(e.to_string())
     }
 }
 
@@ -86,10 +110,10 @@ impl Dialect {
             "libsql" | "https" | "http" | "wss" | "ws" => Ok(Dialect::Sqlite),
             // ClickHouse, whose statements Reylo types and whose schema it does not migrate.
             // Its URL carries secrets in its query too, a token or a header's value, so the message names the server alone.
-            "clickhouse+http" | "clickhouse+https" => Err(Error(format!("Reylo's migrations and reylo run don't support ClickHouse yet, which this URL names: {}", redact(url).split(['?', '#']).next().unwrap_or_default()))),
+            "clickhouse+http" | "clickhouse+https" => Err(Error::new(format!("Reylo's migrations and reylo run don't support ClickHouse yet, which this URL names: {}", redact(url).split(['?', '#']).next().unwrap_or_default()))),
             // A bare path, or one on a Windows drive (`C:\app.db`): any other scheme names a database Reylo doesn't read.
             _ if scheme.len() <= 1 && (lower == ":memory:" || [".db", ".sqlite", ".sqlite3"].iter().any(|e| lower.ends_with(e))) => Ok(Dialect::Sqlite),
-            _ => Err(Error(format!("no database for the URL's scheme: {}", redact(url)))),
+            _ => Err(Error::new(format!("no database for the URL's scheme: {}", redact(url)))),
         }
     }
 
@@ -133,7 +157,7 @@ pub fn redact(url: &str) -> String {
 }
 
 /// The URL without a `password` its query names (a name read decoded, as libpq reads one), and the
-/// last of them, decoded, as libpq takes it: a project's env files write their `PGPASSWORD` there.
+/// last of them, decoded, as libpq takes it.
 /// A credential in the query is as secret as one in the login, so whatever leaves out the login's
 /// for a command line, a message or a cache's key leaves out this one too.
 pub fn without_query_password(url: &str) -> (String, Option<String>) {
@@ -207,7 +231,7 @@ mod tests {
         assert_eq!(redact("mysql://u:pa/ss@h:3306/db?charset=utf8mb4"), "mysql://…@h:3306/db?charset=utf8mb4");
         assert_eq!(redact("mysql://u:pa?ss@h:3306/db"), "mysql://…@h:3306/db");
         assert_eq!(redact("sqlite://app.db"), "sqlite://app.db");
-        // A password the query names, as a project's env files write PGPASSWORD, is left out too.
+        // A password the query names is left out too.
         assert_eq!(redact("postgres://u@h/db?sslmode=require&password=s3cret"), "postgres://…@h/db?sslmode=require");
         // In a Postgres URL a `#` is part of a value, as libpq reads it, so a password after one still goes.
         assert_eq!(redact("postgres://h/db?%70assword=s3cret#x"), "postgres://h/db");
@@ -215,10 +239,10 @@ mod tests {
         assert_eq!(without_query_password("mysql://h/db?password=x#frag"), ("mysql://h/db#frag".to_string(), Some("x".to_string())));
         assert_eq!(without_query_password("postgres://h/db?password=a&password=b%40c&dbname=x"), ("postgres://h/db?dbname=x".to_string(), Some("b@c".to_string())));
         // ClickHouse's URL keeps secrets in its query, which the refusal leaves out.
-        let refusal = Dialect::of_url("clickhouse+https://app:p@ss@db.example:8443/shop?access_token=SECRET&http_header_X-Key=SECRET").unwrap_err().0;
+        let refusal = Dialect::of_url("clickhouse+https://app:p@ss@db.example:8443/shop?access_token=SECRET&http_header_X-Key=SECRET").unwrap_err().message;
         assert!(refusal.ends_with("clickhouse+https://…@db.example:8443/shop") && !refusal.contains("SECRET") && !refusal.contains("ss@"), "{refusal}");
         // A password that holds a `?` is hidden before the query is left out.
-        let cut = Dialect::of_url("clickhouse+https://app:pa?ss@db.example:8443/shop?access_token=SECRET").unwrap_err().0;
+        let cut = Dialect::of_url("clickhouse+https://app:pa?ss@db.example:8443/shop?access_token=SECRET").unwrap_err().message;
         assert!(cut.ends_with("clickhouse+https://…@db.example:8443/shop") && !cut.contains("app:pa"), "{cut}");
     }
 }

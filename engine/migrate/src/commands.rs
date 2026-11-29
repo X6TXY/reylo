@@ -398,7 +398,7 @@ async fn history_table(db: &mut Db) -> Result<String, Error> {
             }
             lines.push("  Grant it the use of the table, as the table's owner:".to_string());
             lines.push(format!("    grant select, insert, update, delete on table {one} to {role}"));
-            Err(Error(lines.join("\n")))
+            Err(Error::new(lines.join("\n")))
         }
         [] => {
             let rows = db.rows(&format!("select coalesce(case when current_schema() is not null then format('%I.%I', current_schema(), '{HISTORY_TABLE}') end, '{HISTORY_TABLE}') as t")).await?;
@@ -428,7 +428,7 @@ async fn history_table(db: &mut Db) -> Result<String, Error> {
             lines.push("  Keep one table holding each migration's row from any of them, its run over its start, and drop the others".to_string());
             lines.push("  Then see what it ran:".to_string());
             lines.push("    reylo migrate status".to_string());
-            Err(Error(lines.join("\n")))
+            Err(Error::new(lines.join("\n")))
         }
     }
 }
@@ -672,7 +672,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
                     let left = std::time::Duration::from_millis(limit).saturating_sub(started.elapsed());
                     if left.is_zero() {
                         let shown = settings.iter().find(|r| r.text("name") == name).map(|r| r.text("shown").to_string()).unwrap_or_default();
-                        return Err(Error(format!("another run of reylo migrate held this database past this session's {name} of {shown}; try again once it finishes")));
+                        return Err(Error::new(format!("another run of reylo migrate held this database past this session's {name} of {shown}; try again once it finishes")));
                     }
                     wait = wait.min(left);
                 }
@@ -687,7 +687,7 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
         Dialect::Mysql => {
             let rows = db.rows("select get_lock(concat('reylo_migrate_', left(sha2(coalesce(database(), ''), 256), 32)), 600)").await?;
             if rows.first().and_then(|r| r.first()) != Some("1") {
-                return Err(Error("another run of reylo migrate held this database for ten minutes; try again once it finishes".into()));
+                return Err(Error::new("another run of reylo migrate held this database for ten minutes; try again once it finishes".into()));
             }
             Ok(None)
         }
@@ -704,13 +704,13 @@ async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Erro
             let mut digest = crate::cache::Sha256::new();
             digest.part(canonical.as_bytes());
             let dir = std::env::temp_dir().join(format!("reylo-migrate-locks{}", user_suffix()));
-            std::fs::create_dir_all(&dir).map_err(|e| Error(format!("cannot make {}: {e}", dir.display())))?;
+            std::fs::create_dir_all(&dir).map_err(|e| Error::new(format!("cannot make {}: {e}", dir.display())))?;
             let path = dir.join(crate::cache::hex(&digest.finish()[..8]));
-            let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| Error(format!("cannot open {}: {e}", path.display())))?;
+            let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| Error::new(format!("cannot open {}: {e}", path.display())))?;
             // Waited for on the runtime's blocking pool, not the run's own thread: an app's runs share
             // it with others, as two deploys on one runtime do, and the one holding the lock must go
             // on to release it.
-            let held = tokio::task::spawn_blocking(move || file.lock().map(|()| file)).await.map_err(|e| Error(format!("waiting for the run's lock: {e}")))?;
+            let held = tokio::task::spawn_blocking(move || file.lock().map(|()| file)).await.map_err(|e| Error::new(format!("waiting for the run's lock: {e}")))?;
             Ok(Some(held?))
         }
     }
@@ -921,7 +921,7 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) ->
                 tokio::time::sleep(std::time::Duration::from_secs(LOCK_PAUSES[(tries - 1).min(LOCK_PAUSES.len() - 1)])).await;
                 tries += 1;
             }
-            Err(Ran::Waited(e)) => return Err(Failure { error: Error(format!("{}: {e}, {LOCK_TRIES} times over {} seconds{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)), undone, breach: None }),
+            Err(Ran::Waited(e)) => return Err(Failure { error: Error::new(format!("{}: {e}, {LOCK_TRIES} times over {} seconds{}", m.name, LOCK_PAUSES.iter().take(LOCK_TRIES - 1).sum::<u64>(), holders(db).await)), undone, breach: None }),
         }
     }
 }
@@ -975,7 +975,7 @@ async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
         // that ("unsupported: DEFAULT for @@lock_wait_timeout"), and takes a number.
         Db::Mysql(_) => {
             let rows = db.rows("select @@global.lock_wait_timeout").await?;
-            let seconds = rows.first().and_then(|r| r.first()).and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| Error("cannot read the server's lock_wait_timeout".into()))?;
+            let seconds = rows.first().and_then(|r| r.first()).and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| Error::new("cannot read the server's lock_wait_timeout".into()))?;
             db.exec(&format!("set session lock_wait_timeout = {seconds}")).await
         }
         _ => Ok(()),
@@ -1065,7 +1065,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> R
         if d == Dialect::Sqlite {
             let broken = db.broken_keys().await?;
             if broken > 0 {
-                return Err(Ran::Failed(Error(format!("{broken} rows break a foreign key after this migration"))));
+                return Err(Ran::Failed(Error::new(format!("{broken} rows break a foreign key after this migration"))));
             }
             crate::catalog::keep_turso_sequences(db).await?;
         }
@@ -2114,7 +2114,7 @@ async fn drop_leftovers(db: &mut Db, leftovers: &[Leftover], log: Log<'_>) -> Re
         let now = db.rows(&format!("select i.indisvalid::text as valid, (not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where l.locktype = 'relation' and l.database = (select d.oid from pg_database d where d.datname = current_database()) and l.relation = i.indrelid and l.mode = 'ShareUpdateExclusiveLock' and l.granted and a.usesysid is not null and l.pid <> pg_backend_pid()))::text as free from pg_index i where i.indexrelid = to_regclass({index})")).await?;
         let Some(row) = now.first() else { continue };
         if row.text("valid") == "true" || row.text("free") != "true" {
-            return Err(Error(format!("{}, which {} left invalid when it was cut off, changed after this deploy read it: another session is working on its table. Deploy again once it has finished.", x.index, x.migration)));
+            return Err(Error::new(format!("{}, which {} left invalid when it was cut off, changed after this deploy read it: another session is working on its table. Deploy again once it has finished.", x.index, x.migration)));
         }
         db.exec(&format!("drop index concurrently if exists {}", x.index)).await?;
         log(&note(format!("Dropped {}, which {} left invalid when it was cut off", x.index, x.migration)));
@@ -3734,6 +3734,93 @@ async fn open(opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize)
     }
 }
 
+/// The refusal of what the project has that uses a table every comparison leaves out, a history table
+/// or another tool's: a view that reads one, a foreign key to one, a routine whose body reads one, a
+/// default that takes one's sequence, a publication that lists one or covers another tool's schema
+/// (whose next change would replace its list, and drop them from it), each as the catalog reads it (an extension's or a platform's own
+/// object is none of the project's). init.sql makes none of what it uses, so it couldn't make them.
+#[cfg(feature = "cli")]
+async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
+    let uses: Vec<(String, String)> = match db.dialect() {
+        Dialect::Postgres => {
+            let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
+            // A schema a publication covers, Postgres 15's, that another tool keeps.
+            let covered = if version >= 150000 {
+                format!(
+                    "union all select distinct pg_describe_object('pg_publication'::regclass, sb.oid, 0), 'schema ' || quote_ident(sn.nspname)
+                    from pg_publication_namespace sbn join pg_publication sb on sb.oid = sbn.pnpubid join pg_namespace sn on sn.oid = sbn.pnnspid
+                    where not ({}) and not {} and {}",
+                    crate::catalog::pg_user_ns("sn.nspname"),
+                    crate::catalog::pg_tool_publication("sb"),
+                    crate::catalog::not_platform("sb.pubowner")
+                )
+            } else {
+                String::new()
+            };
+            db.rows(&format!(
+                "select distinct case when rw.oid is not null then pg_describe_object('pg_class'::regclass, rw.ev_class, 0) else pg_describe_object(dd.classid, dd.objid, 0) end as what,
+                  pg_describe_object('pg_class'::regclass, hc.oid, 0) as uses
+                from pg_class hc join pg_namespace hn on hn.oid = hc.relnamespace
+                  join pg_depend dd on dd.refclassid = 'pg_class'::regclass and dd.refobjid = hc.oid and dd.deptype = 'n'
+                  left join pg_rewrite rw on dd.classid = 'pg_rewrite'::regclass and rw.oid = dd.objid
+                  left join pg_constraint co on dd.classid = 'pg_constraint'::regclass and co.oid = dd.objid
+                  left join pg_attrdef ad on dd.classid = 'pg_attrdef'::regclass and ad.oid = dd.objid
+                  left join pg_proc pr on dd.classid = 'pg_proc'::regclass and pr.oid = dd.objid
+                  left join pg_class dc on dc.oid = coalesce(rw.ev_class, co.conrelid, ad.adrelid)
+                  join pg_namespace dn on dn.oid = coalesce(dc.relnamespace, pr.pronamespace)
+                where {} and dc.oid is distinct from hc.oid and {}
+                  and (dc.oid is null or (not {} and {} and {})) and (pr.oid is null or ({} and {}))
+                union all select distinct pg_describe_object('pg_publication'::regclass, pb.oid, 0), pg_describe_object('pg_class'::regclass, pc.oid, 0)
+                from pg_publication_rel pbr join pg_publication pb on pb.oid = pbr.prpubid join pg_class pc on pc.oid = pbr.prrelid join pg_namespace pn on pn.oid = pc.relnamespace
+                where {} and coalesce((to_jsonb(pbr) ->> 'prexcept')::boolean, false) = false and not {} and {}
+                {covered}
+                order by 1, 2",
+                crate::catalog::pg_left_out_relation("hc", "hn"),
+                crate::catalog::pg_user_ns("dn.nspname"),
+                crate::catalog::pg_left_out_relation("dc", "dn"),
+                crate::catalog::not_extension("pg_class", "dc"),
+                crate::catalog::project_relation("dc", "dn"),
+                crate::catalog::not_extension("pg_proc", "pr"),
+                crate::catalog::not_platform("pr.proowner"),
+                crate::catalog::pg_left_out_relation("pc", "pn"),
+                crate::catalog::pg_tool_publication("pb"),
+                crate::catalog::not_platform("pb.pubowner")
+            ))
+            .await?
+            .iter()
+            .map(|r| (r.text("what").to_string(), r.text("uses").to_string()))
+            .collect()
+        }
+        Dialect::Mysql => {
+            let tools = crate::catalog::mysql_tool_tables(db).await?;
+            let (kept_view, gone_table) = (crate::catalog::mysql_project("view_name", &tools), crate::catalog::mysql_project("table_name", &tools));
+            let (kept_fk, gone_referenced) = (crate::catalog::mysql_project("table_name", &tools), crate::catalog::mysql_project("referenced_table_name", &tools));
+            db.rows(&format!(
+                "select distinct concat('view ', view_name) as what, concat('table ', table_name) as uses from information_schema.view_table_usage
+                  where view_schema = database() and table_schema = database() and {kept_view} and not ({gone_table})
+                union all select distinct concat('constraint ', constraint_name, ' on table ', table_name), concat('table ', referenced_table_name) from information_schema.key_column_usage
+                  where table_schema = database() and referenced_table_schema = database() and referenced_table_name is not null and {kept_fk} and not ({gone_referenced})
+                order by 1, 2"
+            ))
+            .await?
+            .iter()
+            .map(|r| (r.text("what").to_string(), r.text("uses").to_string()))
+            .collect()
+        }
+        Dialect::Sqlite => vec![],
+    };
+    if uses.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut problem = Problem::new("uses-left-out", "This database's schema uses tables Reylo leaves out");
+    for (what, used) in &uses {
+        problem = problem.note(format!("{what} uses {used}"));
+    }
+    Ok(vec![problem
+        .note("Reylo leaves out migration tools' history tables and the tables other tools keep in a database, so init.sql can't make what uses them.")
+        .fix("Drop or change each, then start again", &["reylo migrate init"])])
+}
+
 /// The refusal of the relations in a schema of the project's that a superuser the connected role may
 /// not act as owns, one per owner ([`crate::catalog::out_of_reach_relations`]): they are the project's,
 /// which every comparison reads, but no migration the role runs may change them and no shadow it makes
@@ -3969,7 +4056,7 @@ async fn new_database(db: &mut Db) -> Result<NewDatabase, Error> {
         return Ok(NewDatabase::default());
     }
     let rows = db.rows(&format!("select ({})::text as platform, (current_setting('server_version_num')::int < 150000)::text as public_create", crate::catalog::platform_names())).await?;
-    let r = rows.first().ok_or_else(|| Error("no answer".into()))?;
+    let r = rows.first().ok_or_else(|| Error::new("no answer".into()))?;
     let platform = r.text("platform") == "true";
     let public_create = r.text("public_create") == "true";
     let api_changed = !Api::read(db, platform).await?.changes.is_empty();
@@ -4133,7 +4220,7 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
             }
             Err(f) => {
                 rows.row(log, &paint("bold red", "✗"), &m.name, "failed");
-                applied.push(serde_json::json!({ "name": m.name, "state": "failed", "error": f.error.0 }));
+                applied.push(serde_json::json!({ "name": m.name, "state": "failed", "error": f.error.message }));
                 log("");
                 let started = started.contains(&m.name.as_str());
                 let ran: Vec<String> = history.iter().filter(|r| r.applied).map(|r| r.name.clone()).chain(applied.iter().filter(|a| a["state"] == "applied").filter_map(|a| a["name"].as_str().map(String::from))).collect();
@@ -4689,7 +4776,7 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
         (Some(column), Breaks::NotNull) => (format!("The migration {} failed on rows with nulls in {table}.{column}", m.name), format!("{table}.{column}")),
         _ => (format!("The migration {} failed on rows that break {name}", m.name), name.clone()),
     };
-    let mut problem = Problem::new("rows-break-constraint", title).note(&f.error.0);
+    let mut problem = Problem::new("rows-break-constraint", title).note(&f.error.message);
     let earlier = match before.as_slice() {
         [] => None,
         [one] => Some(format!("The migration before it, {one},")),
@@ -4731,7 +4818,7 @@ async fn rows_failure(db: &mut Db, opts: &Options, m: &Migration, f: &Failure, r
 /// and to be fixed and run again; elsewhere, where its change or its row may be in place, the dry run
 /// says which.
 fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: bool) -> Problem {
-    let problem = Problem::new("migration-failed", format!("The migration {} failed", m.name)).note(&e.0);
+    let problem = Problem::new("migration-failed", format!("The migration {} failed", m.name)).note(&e.message);
     if started {
         return problem
             .note("A run before this one was cut off here, so its change may be in place.")
@@ -4993,7 +5080,7 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, versi
             }
         }
         if shadows.server.dialect() == Dialect::Sqlite {
-            std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| Error(format!("cannot make {}: {e}", file.display())))?;
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| Error::new(format!("cannot make {}: {e}", file.display())))?;
             made_file = true;
         }
         shadows.url(lane, &file).await.map(Ok)
@@ -5024,7 +5111,7 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, versi
                 .spawn();
             match child {
                 Ok(child) => Ok(wait_holding(shadows.server, child, own_group, signals).await),
-                Err(e) => Err(Error(format!("cannot run {}: {e}", command[0]))),
+                Err(e) => Err(Error::new(format!("cannot run {}: {e}", command[0]))),
             }
         }
         Ok(Err(why)) => {
@@ -5903,21 +5990,15 @@ async fn read_count(target: &mut Db, query: &str, limit: u64, timed: &mut bool) 
     match try_count(target, query, limit).await {
         Ok(n) => Some(n),
         Err(e) => {
-            *timed |= timed_out(&e);
+            *timed |= e.timed_out();
             None
         }
     }
 }
 
-/// Whether a read's error, lowercased, is its time running out: the statement's or the wait for a lock.
+/// [`read_count`], with the read's error where it fails.
 #[cfg(feature = "cli")]
-fn timed_out(e: &str) -> bool {
-    e.contains("statement timeout") || e.contains("execution time") || e.contains("lock timeout") || e.contains("lock wait timeout")
-}
-
-/// [`read_count`], with the read's error, lowercased, where it fails.
-#[cfg(feature = "cli")]
-async fn try_count(target: &mut Db, query: &str, limit: u64) -> Result<u64, String> {
+async fn try_count(target: &mut Db, query: &str, limit: u64) -> Result<u64, Error> {
     let query = query.trim().trim_end_matches(';');
     let sql = match target.dialect() {
         Dialect::Postgres => format!("select count(*)::text as n from ({query} limit {}) as s", limit + 1),
@@ -5931,14 +6012,11 @@ async fn try_count(target: &mut Db, query: &str, limit: u64) -> Result<u64, Stri
         Dialect::Mysql => target.exec(&format!("set session lock_wait_timeout = {}", READ_MS.div_ceil(1000))).await.is_ok() && target.exec("start transaction read only").await.is_ok(),
         Dialect::Sqlite => true,
     };
-    let read = if opened { target.rows(&sql).await } else { Err(Error("no transaction to read in".to_string())) };
+    let read = if opened { target.rows(&sql).await } else { Err(Error::new("no transaction to read in".to_string())) };
     if target.dialect() != Dialect::Sqlite {
         let _ = target.exec("rollback").await;
     }
-    match read {
-        Ok(rows) => rows.first().and_then(|r| r.text("n").parse().ok()).ok_or_else(|| "no count".to_string()),
-        Err(e) => Err(e.0.to_ascii_lowercase()),
-    }
+    read?.first().and_then(|r| r.text("n").parse().ok()).ok_or_else(|| Error::new("no count".to_string()))
 }
 
 /// The line a table or column dropped is said with, with what the target held of it.
@@ -6202,8 +6280,9 @@ async fn read_rows(target: &mut Db, query: String, repeats: bool) -> RowRead {
     match try_count(target, &query, 1000).await {
         Ok(0) => RowRead::Clean,
         Ok(n) => RowRead::Broken { n, query, repeats },
-        Err(e) if timed_out(&e) => RowRead::Unread(format!("reading the rows ran past {} s", READ_MS / 1000)),
-        Err(e) if e.contains("read-only transaction") => RowRead::Unread("reading the rows would write to this database".to_string()),
+        Err(e) if e.timed_out() => RowRead::Unread(format!("reading the rows ran past {} s", READ_MS / 1000)),
+        // Postgres's `read_only_sql_transaction` and MySQL's `ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION`.
+        Err(e) if matches!(e.code.as_deref(), Some("25006" | "1792")) => RowRead::Unread("reading the rows would write to this database".to_string()),
         Err(_) => RowRead::Unread("the read failed on this database".to_string()),
     }
 }
@@ -6781,12 +6860,14 @@ async fn wipe_rows_on(db: &mut Db) -> Result<usize, Error> {
             let schema = crate::diff::read(db).await?;
             schema.objects.values().filter(|o| o.kind == Some(crate::diff::Kind::Table) && !o.extra.iter().any(|l| l.starts_with("shape foreign"))).filter_map(|o| o.id.strip_prefix("table ").map(String::from)).collect()
         }
-        Dialect::Mysql => db
-            .rows(&format!("select table_name as n from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE' and {}", crate::catalog::not_history("table_name")))
+        Dialect::Mysql => {
+            let tools = crate::catalog::mysql_tool_tables(db).await?;
+            db.rows(&format!("select table_name as n from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE' and {}", crate::catalog::mysql_project("table_name", &tools)))
             .await?
             .iter()
             .map(|r| format!("`{}`", r.text("n").replace('`', "``")))
-            .collect(),
+            .collect()
+        },
         // A virtual table's own tables (an FTS5 index's, an R*Tree's) are its to empty, and a libSQL
         // vector index's are libSQL's: deleting from them directly breaks it.
         Dialect::Sqlite => db
@@ -7321,7 +7402,7 @@ fn missing_at(url: &str, root: &Path) -> Result<Option<(PathBuf, &'static str)>,
 /// The same for a command that only reads: its error.
 fn there(opts: &Options) -> Result<(), Error> {
     match missing(opts)? {
-        Some(m) => Err(Error(m)),
+        Some(m) => Err(Error::new(m)),
         None => Ok(()),
     }
 }
@@ -7698,7 +7779,7 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     let lane = shadows.lane();
     let empty = async {
         if let Err((_, e)) = shadows.open(lane).await? {
-            return Err(Error(format!("An empty shadow database can't be made: {e}")));
+            return Err(Error::new(format!("An empty shadow database can't be made: {e}")));
         }
         let lines = catalog(shadows.db(lane)).await?;
         let target = read_target(shadows.db(lane), None).await?;
@@ -7829,7 +7910,7 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
     }
     static VALID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9_]+$").expect("a valid pattern"));
     if name.is_empty() {
-        return Err(Error("name the migration: reylo migrate new <name>".into()));
+        return Err(Error::new("name the migration: reylo migrate new <name>".into()));
     }
     if !VALID.is_match(name) {
         // The name it was likely meant to be: lowercase, with a _ for each run of anything else.
@@ -7842,7 +7923,7 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
             }
         }
         let like = like.trim_matches('_');
-        return Err(Error(if like.is_empty() { "a migration's name is a-z, 0-9 and _".to_string() } else { format!("a migration's name is a-z, 0-9 and _, as {like}") }));
+        return Err(Error::new(if like.is_empty() { "a migration's name is a-z, 0-9 and _".to_string() } else { format!("a migration's name is a-z, 0-9 and _, as {like}") }));
     }
     let (files, _) = opts.migrations()?;
     // The migrations replay in the lock's order, then its drafts; a lock that can't be read is
@@ -9543,7 +9624,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 let file = Migration { name: "plan".into(), time: String::new(), path: PathBuf::new(), sql };
                 match crate::locks::run_watched(db, &file).await {
                     Ok(found) => hazards.extend(found),
-                    Err(e) => return Ok((Some(e.0), hazards)),
+                    Err(e) => return Ok((Some(e.message), hazards)),
                 }
             }
             Ok((None, hazards))
@@ -9551,7 +9632,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let planned = plan.runnable().cloned().collect::<Vec<_>>().join(";\n");
         let pg_cron = shadows.before(c, &planned).await?;
         let (mut failed, mut hazards) = run_pieces(shadows.db(c), pieces(&split, &plan)).await?;
-        failed = shadows.after(c, pg_cron, failed.map_or(Ok(()), |e| Err(Error(e)))).await?.err().map(|e| e.0);
+        failed = shadows.after(c, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
         // On MySQL each statement is a file of its own: a table an earlier one made has no rows.
         if d == Dialect::Mysql {
             let made = crate::locks::mysql_tables_made(plan.runnable().map(String::as_str));
@@ -9586,7 +9667,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 }
                 let pg_cron = shadows.before(c2, &planned).await?;
                 (failed, hazards) = run_pieces(shadows.db(c2), pieces(&shape, &plan)).await?;
-                failed = shadows.after(c2, pg_cron, failed.map_or(Ok(()), |e| Err(Error(e)))).await?.err().map(|e| e.0);
+                failed = shadows.after(c2, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
                 reached = catalog(shadows.db(c2)).await?;
                 let note = match (&shape, commits) {
                     (Some(_), _) => format!("  {} Drops each index it replaces before it builds the new one: built first, the new ones didn't reach {target_name}", paint("yellow", "!")),
@@ -9685,7 +9766,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                     drafted.empty = false;
                 }
                 Ok(Ok(_)) => {}
-                Ok(Err(why)) | Err(Error(why)) => drafted.notes.push(format!("  {} It may leave out a grant {target_name} states to the Data API's roles: {why}", paint("yellow", "!"))),
+                Ok(Err(why)) | Err(Error { message: why, .. }) => drafted.notes.push(format!("  {} It may leave out a grant {target_name} states to the Data API's roles: {why}", paint("yellow", "!"))),
             }
             Ok(Ok(drafted))
         }
@@ -9901,13 +9982,16 @@ async fn published_schemas(db: &mut Db) -> Result<Vec<String>, Error> {
     let rows = db
         .rows(&format!(
             "select distinct n.nspname as name from pg_publication p
-               cross join lateral (select c.relnamespace as ns from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid where pr.prpubid = p.oid {in_schema}) o
+               cross join lateral (select c.relnamespace as ns from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid join pg_namespace cn on cn.oid = c.relnamespace where pr.prpubid = p.oid and {} {in_schema}) o
                join pg_namespace n on n.oid = o.ns
-             where {} and not ({} and p.pubname = {})
+             where {} and not ({} and p.pubname = {}) and not {} and {}
              order by 1",
+            crate::catalog::pg_published("c", "cn"),
             crate::catalog::not_platform("p.pubowner"),
             crate::catalog::platform_names(),
-            crate::db::literal(crate::catalog::PLATFORM_PUBLICATION)
+            crate::db::literal(crate::catalog::PLATFORM_PUBLICATION),
+            crate::catalog::pg_tool_publication("p"),
+            crate::catalog::PG_USER_NS
         ))
         .await?;
     Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
@@ -9924,12 +10008,12 @@ async fn schemas_to_name(db: &mut Db) -> Result<Vec<String>, Error> {
             "select n.nspname as name from pg_namespace n where {} and {} and (exists (
                select 1 from pg_depend d where d.refclassid = 'pg_namespace'::regclass and d.refobjid = n.oid and d.deptype = 'n'
                  and not exists (select 1 from pg_depend o where o.classid = d.classid and o.objid = d.objid and o.deptype in ('e', 'a', 'i'))
-                 and not (d.classid = 'pg_class'::regclass and d.objid in (select oid from pg_class where not {})))
+                 and not (d.classid = 'pg_class'::regclass and d.objid in (select pc.oid from pg_class pc where not {})))
                or (n.nspname <> 'public' and not exists (select 1 from pg_depend d where d.refclassid = 'pg_namespace'::regclass and d.refobjid = n.oid)))
              order by 1",
             crate::catalog::PG_USER_NS,
             crate::catalog::not_platform_schema("n"),
-            crate::catalog::not_history("relname")
+            crate::catalog::pg_not_history("pc")
         ))
         .await?;
     Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
@@ -10118,7 +10202,7 @@ async fn checked_against_dump(db: &mut Db, opts: &Options, schemas: &[String], s
         match shadows.open(empty).await {
             Ok(Ok(())) => {}
             Err(e) => return Ok(Err(NotOwn::NoShadow(e))),
-            Ok(Err(_)) => return Ok(Err(NotOwn::NoShadow(Error("an empty shadow database can't be made".into())))),
+            Ok(Err(_)) => return Ok(Err(NotOwn::NoShadow(Error::new("an empty shadow database can't be made".into())))),
         }
         shadows.taint(empty);
         let Some(planned) = plan_text(shadows.db(empty), db, None).await else { return Ok(Err(NotOwn::Short(vec!["  Reylo can't write it as SQL of its own".to_string()]))) };
@@ -10172,8 +10256,10 @@ fn without_platform_column_options(statement: &str) -> Option<String> {
 /// heads it with, `-- Name: …; Type: …; Schema: …; Owner: <role>`, up to the next one, so an object
 /// goes with its owner, privileges and comment, and a default privilege with the role it is for. A
 /// relation's entries in one of the `project` schemas stay, whoever owns it: the relation is the
-/// project's ([`crate::catalog::project_relation`]).
-fn without_entries_of(text: &str, owners: &[String], project: &[String]) -> String {
+/// project's ([`crate::catalog::project_relation`]). Each of `tools`, another tool's object as
+/// `(name, kind, schema, labelled)` in pg_dump's words (`labelled` the name its privileges, comment
+/// and label are given), goes too, with them.
+fn without_entries_of(text: &str, owners: &[String], project: &[String], tools: &[(String, String, String, String)]) -> String {
     static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^--\n-- (?:Data for )?Name: ([^\n]*); Type: ([^\n]*); Schema: ([^\n]*); Owner: ([^;\n]*)(?:; Tablespace: [^\n]*)?\n--\n").expect("a valid pattern"));
     // pg_dump's types for a relation and for what it holds, and the names it gives the privileges,
     // comments and labels on them.
@@ -10182,7 +10268,10 @@ fn without_entries_of(text: &str, owners: &[String], project: &[String]) -> Stri
     let relation = |name: &str, kind: &str| RELATION.contains(&kind) || (matches!(kind, "ACL" | "COMMENT" | "SECURITY LABEL") && ON_RELATION.iter().any(|p| name.starts_with(p)));
     let heads: Vec<(usize, bool)> = HEADER
         .captures_iter(text)
-        .map(|c| (c.get(0).map_or(0, |m| m.start()), owners.iter().any(|o| o == &c[4]) && !(project.iter().any(|s| s == &c[3]) && relation(&c[1], &c[2]))))
+        .map(|c| {
+            let tool = tools.iter().any(|(name, kind, schema, labelled)| schema == &c[3] && ((kind == &c[2] && name == &c[1]) || (matches!(&c[2], "ACL" | "COMMENT" | "SECURITY LABEL") && labelled == &c[1])));
+            (c.get(0).map_or(0, |m| m.start()), tool || (owners.iter().any(|o| o == &c[4]) && !(project.iter().any(|s| s == &c[3]) && relation(&c[1], &c[2]))))
+        })
         .collect();
     let Some(&(first, _)) = heads.first() else { return text.to_string() };
     let mut out = text[..first].to_string();
@@ -10411,7 +10500,25 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             // which is the project's whoever owns it.
             let owners = crate::catalog::platform_owners(db).await?;
             let project = crate::catalog::user_schemas(db).await?;
-            let text = without_entries_of(&crate::db::pg_dump(&opts.url, version / 10000, &args)?, &owners, &project);
+            // Another tool's triggers, routines and event triggers in a dumped schema, which every
+            // comparison leaves out, each as pg_dump heads its entry: a trigger runs a function in a
+            // schema no file makes.
+            let tools: Vec<(String, String, String, String)> = db
+                .rows(&format!(
+                    "select format('%s %s', c.relname, tg.tgname) as name, 'TRIGGER' as kind, n.nspname as schema, format('TRIGGER %s ON %s', quote_ident(tg.tgname), quote_ident(c.relname)) as labelled
+                       from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace where not tg.tgisinternal and {}
+                     union all select format('%s(%s)', p.proname, pg_get_function_identity_arguments(p.oid)), 'FUNCTION', n.nspname, format('FUNCTION %s(%s)', quote_ident(p.proname), pg_get_function_identity_arguments(p.oid))
+                       from pg_proc p join pg_namespace n on n.oid = p.pronamespace where {}
+                     union all select et.evtname, 'EVENT TRIGGER', '-', format('EVENT TRIGGER %s', quote_ident(et.evtname)) from pg_event_trigger et where {}",
+                    crate::catalog::pg_tool_trigger("tg"),
+                    crate::catalog::pg_tool_function("p"),
+                    crate::catalog::pg_tool_event_trigger("et")
+                ))
+                .await?
+                .iter()
+                .map(|r| (r.text("name").to_string(), r.text("kind").to_string(), r.text("schema").to_string(), r.text("labelled").to_string()))
+                .collect();
+            let text = without_entries_of(&crate::db::pg_dump(&opts.url, version / 10000, &args)?, &owners, &project, &tools);
             // psql's meta-commands, which pg_dump writes on lines of their own around the file.
             static META: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\\(un)?restrict\b.*$").expect("a valid pattern"));
             let text = META.replace_all(&text, "");
@@ -10549,6 +10656,8 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             } else {
                 ("''", "null")
             };
+            let schemas = schemas.replace("where pn.pnpubid = p.oid)", &format!("where pn.pnpubid = p.oid and {})", crate::catalog::PG_USER_NS));
+            let (published, tool_publication) = (crate::catalog::pg_published("c", "n"), crate::catalog::pg_tool_publication("p"));
             // Whether a publication publishes its tables' stored generated columns is Postgres 18's.
             let generated = if version >= 180000 { "case when p.pubgencols = 's' then ', publish_generated_columns = stored' else '' end" } else { "''" };
             // All sequences, and the tables all tables leave out, are Postgres 19's, written as pg_dump 19 writes them.
@@ -10562,6 +10671,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             } else {
                 ("case when p.puballtables then 'ALL TABLES' end", "")
             };
+            let all = all.replace("and pr.prexcept)", &format!("and pr.prexcept and {published})"));
             for r in db
                 .rows(&format!(
                     "select 0 as k, et.evtname::text as name, format('CREATE EVENT TRIGGER %I ON %s', et.evtname, et.evtevent)
@@ -10576,14 +10686,14 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                     select 1, p.pubname::text, format('CREATE PUBLICATION %I', p.pubname)
                         || coalesce(' FOR ' || coalesce({all}, nullif(concat_ws(', ',
                           (select string_agg(format('TABLE %I.%I', n.nspname, c.relname) || {columns}, ', ' order by n.nspname, c.relname)
-                            from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid join pg_namespace n on n.oid = c.relnamespace where pr.prpubid = p.oid{listed_only}),
+                            from pg_publication_rel pr join pg_class c on c.oid = pr.prrelid join pg_namespace n on n.oid = c.relnamespace where pr.prpubid = p.oid{listed_only} and {published}),
                           {schemas}), '')), '')
                         || format(' WITH (publish = %L%s%s)', concat_ws(', ', case when p.pubinsert then 'insert' end, case when p.pubupdate then 'update' end,
                           case when p.pubdelete then 'delete' end, case when p.pubtruncate then 'truncate' end), case when p.pubviaroot then ', publish_via_partition_root = true' else '' end, {generated}),
                       null,
                       case when p.pubowner <> {me} then format('ALTER PUBLICATION %I OWNER TO %I', p.pubname, pg_get_userbyid(p.pubowner)) end,
                       case when obj_description(p.oid, 'pg_publication') is not null then format('COMMENT ON PUBLICATION %I IS %L', p.pubname, obj_description(p.oid, 'pg_publication')) end
-                    from pg_publication p where {} and not ({} and p.pubname = {})
+                    from pg_publication p where {} and not ({} and p.pubname = {}) and not {tool_publication}
                     order by k, name",
                     crate::catalog::not_extension("pg_event_trigger", "et"),
                     crate::catalog::not_platform("et.evtowner"),
@@ -10627,10 +10737,11 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             // which no schema dumped holds: its triggers, whose function is no platform's, and its
             // policies, which pg_dump writes only with their table.
             let list = named_schemas.iter().map(|s| crate::db::literal(s)).collect::<Vec<_>>().join(", ");
+            let tool_trigger = crate::catalog::pg_tool_trigger("t");
             let extra = db
                 .rows(&format!(
                     "select pg_get_triggerdef(t.oid) || ';' as s from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = t.tgfoid
-                    where not t.tgisinternal and t.tgparentid = 0 and n.nspname not in ({list}) and not {} and {}
+                    where not t.tgisinternal and t.tgparentid = 0 and n.nspname not in ({list}) and not {} and {} and not {tool_trigger}
                     union all
                     select format('CREATE POLICY %I ON %I.%I AS %s FOR %s TO %s%s%s;', p.polname, n.nspname, c.relname, case when p.polpermissive then 'PERMISSIVE' else 'RESTRICTIVE' end,
                       case p.polcmd when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE' when 'd' then 'DELETE' else 'ALL' end,
@@ -10669,7 +10780,8 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             static AUTO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" AUTO_INCREMENT=\d+").expect("a valid pattern"));
             static DEFINER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" DEFINER=\S+").expect("a valid pattern"));
             let mut out = vec!["set foreign_key_checks = 0;".to_string()];
-            let tables = db.rows(&format!("select table_name as n, table_type as t from information_schema.tables where table_schema = database() and {} order by table_type, table_name", crate::catalog::not_history("table_name"))).await?;
+            let tools = crate::catalog::mysql_tool_tables(db).await?;
+            let tables = db.rows(&format!("select table_name as n, table_type as t from information_schema.tables where table_schema = database() and {} order by table_type, table_name", crate::catalog::mysql_project("table_name", &tools))).await?;
             for t in tables.iter().filter(|t| t.text("t") == "BASE TABLE") {
                 let row = db.rows(&format!("show create table `{}`", t.text("n"))).await?;
                 out.push(format!("{};", AUTO.replace(row.first().map(|r| r.text("Create Table")).unwrap_or_default(), "")));
@@ -10698,7 +10810,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                 let row = db.rows(&format!("show create view `{name}`")).await?;
                 out.push(format!("{};", DEFINER.replace(row.first().map(|r| r.text("Create View")).unwrap_or_default(), "")));
             }
-            for r in db.rows(&format!("select trigger_name as n from information_schema.triggers where trigger_schema = database() and {}", crate::catalog::not_history("event_object_table"))).await? {
+            for r in db.rows(&format!("select trigger_name as n from information_schema.triggers where trigger_schema = database() and {}", crate::catalog::mysql_project_trigger(&tools))).await? {
                 let row = db.rows(&format!("show create trigger `{}`", r.text("n"))).await?;
                 out.push(format!("{};", DEFINER.replace(row.first().map(|x| x.text("SQL Original Statement")).unwrap_or_default(), "")));
             }
@@ -10763,13 +10875,15 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     // Relations of the project's a superuser out of the role's reach owns are its to give first: no
     // file the role runs makes them as they are here.
     let problems = out_of_reach(&mut db, &opts.url).await;
+    let uses = uses_left_out(&mut db).await;
     let lines = catalog(&mut db).await;
     let left = left_out(&mut db, schemas).await;
     let roles = named_roles(&mut db).await;
     let new = new_database(&mut db).await;
     let realtime = platform_publication_of_all_tables(&mut db).await;
     db.close().await;
-    let problems = problems?;
+    let mut problems = problems?;
+    problems.extend(uses?);
     let mut roles = roles?;
     let new = new?;
     if !problems.is_empty() {
@@ -10973,7 +11087,7 @@ async fn run_to(db: &mut Db, plan: &[String], then: &[String], expect: &[String]
     let result = async {
         db.script(&statements.join("\n")).await?;
         if d == Dialect::Sqlite && db.broken_keys().await? > 0 {
-            return Err(Error("rows would break a foreign key".into()));
+            return Err(Error::new("rows would break a foreign key".into()));
         }
         crate::catalog::keep_turso_sequences(db).await?;
         let now = crate::catalog::without_comments(&crate::catalog::without_extra_children(&catalog(db).await?, expect));
@@ -11044,12 +11158,12 @@ async fn take_to(db: &mut Db, target: &Target, then: &[String], expect: &[String
         let mut committed = false;
         for s in statements.iter().chain(then) {
             if let Err(e) = db.script(&format!("{};", s.trim_end().trim_end_matches(';'))).await {
-                return Err(if committed { Error(format!("{}\n{COMMITTED}", e.0)) } else { e });
+                return Err(if committed { Error::new(format!("{}\n{COMMITTED}", e.message)) } else { e });
             }
             committed |= s == crate::diff::COMMIT;
         }
         if d == Dialect::Sqlite && db.broken_keys().await? > 0 {
-            return Err(Error("rows would break a foreign key".into()));
+            return Err(Error::new("rows would break a foreign key".into()));
         }
         crate::catalog::keep_turso_sequences(db).await?;
         let now = crate::catalog::without_comments(&crate::catalog::without_extra_children(&catalog(db).await?, expect));
@@ -11841,7 +11955,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
         let plan = match undone {
             Some(plan) => plan,
             None => match take_to(db, &k_target, &forget, &at_kept, None).await {
-                Err(e) => return fail("Rewinding this database failed", e.0, log),
+                Err(e) => return fail("Rewinding this database failed", e.message, log),
                 Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
                 Ok(Err(Unreached::Differs(now, expect))) => return refused("Rewinding this database wouldn't reach what its migrations make", describe_diff("this database", &now, "its migrations", &expect), log),
                 Ok(Ok((_, plan))) => {
@@ -11938,7 +12052,7 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
             }
             let target = read_target(shadows.db(lane), None).await?;
             match take_to(db, &target, &[], &expect, None).await {
-                Err(e) => return fail("Undoing changes no migration made failed", e.0, log),
+                Err(e) => return fail("Undoing changes no migration made failed", e.message, log),
                 Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
                 Ok(Err(Unreached::Differs(now, expect))) => return refused("Undoing changes no migration made wouldn't reach what the migrations make", describe_diff("this database", &now, "the migrations", &expect), log),
                 Ok(Ok((_, plan))) => {
@@ -12166,7 +12280,7 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
         let target = read_target(shadows.db(s_lane), Some(schema_sql)).await?;
         let counts = table_rows(db).await?;
         let (renames, plan) = match take_to(db, &target, &[], &wanted, Some((push, asked))).await {
-            Err(e) => return fail(if d == Dialect::Mysql { "reylo db push failed partway" } else { "reylo db push failed" }, e.0, log),
+            Err(e) => return fail(if d == Dialect::Mysql { "reylo db push failed partway" } else { "reylo db push failed" }, e.message, log),
             Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
             Ok(Err(Unreached::Differs(now, expect))) => {
                 let problem = Problem::new("db-push-incomplete", format!("Reylo can't fully synchronize this database with {}", shown(&opts.schema))).lines(describe_diff("this database", &now, &shown(&opts.schema), &expect)).fix("Write the change as a migration, finishing by hand what it leaves out", &["reylo migrate new <name>"]);
@@ -13182,10 +13296,26 @@ mod tests {
         // superuser, with its privileges, and its default privileges, among the project's.
         let dump = "SET check_function_bodies = false;\n\n--\n-- Name: create_playground(regclass, boolean); Type: FUNCTION; Schema: public; Owner: postgres\n--\n\nCREATE FUNCTION public.create_playground(src regclass, b boolean) RETURNS integer\n    LANGUAGE sql\n    AS $$select 1$$;\n\n\nALTER FUNCTION public.create_playground(src regclass, b boolean) OWNER TO postgres;\n\n--\n-- Name: users; Type: TABLE; Schema: public; Owner: tsdbadmin\n--\n\nCREATE TABLE public.users (\n    id integer NOT NULL\n);\n\n\nALTER TABLE public.users OWNER TO tsdbadmin;\n\n--\n-- Name: FUNCTION create_playground(src regclass, b boolean); Type: ACL; Schema: public; Owner: postgres\n--\n\nGRANT ALL ON FUNCTION public.create_playground(src regclass, b boolean) TO tsdbadmin;\n\n--\n-- Name: DEFAULT PRIVILEGES FOR SCHEMAS; Type: DEFAULT ACL; Schema: -; Owner: postgres\n--\n\nALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT USAGE ON SCHEMAS TO tsdbadmin;\n\n\n--\n-- PostgreSQL database dump complete\n--\n";
         let public = ["public".to_string()];
-        let kept = without_entries_of(dump, &["postgres".to_string()], &public);
+        let kept = without_entries_of(dump, &["postgres".to_string()], &public, &[]);
         assert_eq!(kept, "SET check_function_bodies = false;\n\n--\n-- Name: users; Type: TABLE; Schema: public; Owner: tsdbadmin\n--\n\nCREATE TABLE public.users (\n    id integer NOT NULL\n);\n\n\nALTER TABLE public.users OWNER TO tsdbadmin;\n\n");
         // With no platform's role among the owners, the dump is as written.
-        assert_eq!(without_entries_of(dump, &["supabase_admin".to_string()], &public), dump);
+        assert_eq!(without_entries_of(dump, &["supabase_admin".to_string()], &public, &[]), dump);
+    }
+
+    #[test]
+    fn a_dump_leaves_out_another_tools_entries() {
+        // As pg_dump writes public on a database AWS DMS captured DDL from and Hasura serves: DMS's
+        // function with its privileges, and Hasura's trigger on the project's table, beside the table.
+        let table = "--\n-- Name: orders; Type: TABLE; Schema: public; Owner: app\n--\n\nCREATE TABLE public.orders (\n    id integer NOT NULL\n);\n\n\nALTER TABLE public.orders OWNER TO app;\n\n";
+        let dump = format!("--\n-- Name: awsdms_intercept_ddl(); Type: FUNCTION; Schema: public; Owner: app\n--\n\nCREATE FUNCTION public.awsdms_intercept_ddl() RETURNS event_trigger\n    LANGUAGE plpgsql\n    AS $$begin end$$;\n\n--\n-- Name: FUNCTION awsdms_intercept_ddl(); Type: ACL; Schema: public; Owner: app\n--\n\nGRANT ALL ON FUNCTION public.awsdms_intercept_ddl() TO PUBLIC;\n\n{table}--\n-- Name: orders notify_hasura_new_order_INSERT; Type: TRIGGER; Schema: public; Owner: app\n--\n\nCREATE TRIGGER \"notify_hasura_new_order_INSERT\" AFTER INSERT ON public.orders FOR EACH ROW EXECUTE FUNCTION hdb_catalog.notify_hasura_new_order_insert();\n\n--\n-- Name: TRIGGER \"notify_hasura_new_order_INSERT\" ON orders; Type: COMMENT; Schema: public; Owner: app\n--\n\nCOMMENT ON TRIGGER \"notify_hasura_new_order_INSERT\" ON public.orders IS 'Hasura';\n\n");
+        let tools = [
+            ("awsdms_intercept_ddl()".to_string(), "FUNCTION".to_string(), "public".to_string(), "FUNCTION awsdms_intercept_ddl()".to_string()),
+            ("orders notify_hasura_new_order_INSERT".to_string(), "TRIGGER".to_string(), "public".to_string(), "TRIGGER \"notify_hasura_new_order_INSERT\" ON orders".to_string()),
+        ];
+        assert_eq!(without_entries_of(&dump, &[], &["public".to_string()], &tools), table);
+        // Of a schema not dumped, the same names are another object's.
+        let elsewhere = tools.map(|(name, kind, _, labelled)| (name, kind, "sales".to_string(), labelled));
+        assert_eq!(without_entries_of(&dump, &[], &["public".to_string()], &elsewhere), dump);
     }
 
     #[test]
@@ -13204,9 +13334,9 @@ mod tests {
         let function = "--\n-- Name: helper(); Type: FUNCTION; Schema: public; Owner: postgres\n--\n\nCREATE FUNCTION public.helper() RETURNS integer\n    LANGUAGE sql\n    AS $$select 1$$;\n\n--\n-- Name: FUNCTION helper(); Type: ACL; Schema: public; Owner: postgres\n--\n\nGRANT ALL ON FUNCTION public.helper() TO app;\n\n";
         let dump = format!("SET check_function_bodies = false;\n\n{function}{table}");
         let owners = ["postgres".to_string()];
-        assert_eq!(without_entries_of(&dump, &owners, &["public".to_string()]), format!("SET check_function_bodies = false;\n\n{table}"));
+        assert_eq!(without_entries_of(&dump, &owners, &["public".to_string()], &[]), format!("SET check_function_bodies = false;\n\n{table}"));
         // In a schema of the platform's, the table is the platform's too.
-        assert_eq!(without_entries_of(&dump, &owners, &[]), "SET check_function_bodies = false;\n\n");
+        assert_eq!(without_entries_of(&dump, &owners, &[], &[]), "SET check_function_bodies = false;\n\n");
     }
 
     #[test]

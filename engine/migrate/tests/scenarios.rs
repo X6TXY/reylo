@@ -2261,7 +2261,7 @@ async fn a_publications_sequences_and_exceptions_are_its_own(mut p: P) {
     let mut said = Vec::new();
     let text = match reylo_migrate::db_introspect(&p.opts(), &["public".to_string()], &mut |l: &str| said.push(l.to_string())).await {
         Ok(Ok(text)) => text,
-        other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+        other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
     };
     assert_eq!(said.first().map(String::as_str), Some("» Reading other too, which a publication names"), "{}", said.join("\n"));
     assert!(text.contains("CREATE PUBLICATION p FOR ALL TABLES EXCEPT (TABLE ONLY other.x, TABLE ONLY public.a), ALL SEQUENCES"), "{text}");
@@ -5520,6 +5520,30 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
         assert_has!(p.output(), &format!(r"_{name}\.sql\n      ! It {what}"));
         std::fs::remove_file(p.dir.join("migrations").join(format!("20991231000000_{name}.sql"))).unwrap();
     }
+    // A change MySQL makes only under the exclusive lock of a rename or of keys enabled: an InnoDB
+    // table's reads no row, and MyISAM's `enable keys` rebuilds the indexes from every row.
+    let users = table("'ok','happy'", "bigint", " partition by hash (id) partitions 2");
+    p.schema(&users.replace("table users", "table people"));
+    p.file("20991231000000_by_hand_rename.sql", "alter table users rename to people;");
+    p.relock();
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    let said = p.output();
+    assert!(said.contains("_by_hand_rename.sql") && !said.contains("_by_hand_rename.sql\n      !"), "{said}");
+    std::fs::remove_file(p.dir.join("migrations").join("20991231000000_by_hand_rename.sql")).unwrap();
+    let counts = "create table counts (id int not null, v int, primary key (id), key (v)) engine=myisam;";
+    p.schema(&format!("{users}{counts}\n"));
+    p.file("20991230000000_counts.sql", counts);
+    // Rows under a disabled index, which `enable keys` builds again from every row.
+    p.file("20991230000001_counts_off.sql", "alter table counts disable keys;");
+    p.file("20991230000002_counts_rows.sql", "insert into counts values (1, 1), (2, 2);");
+    p.relock();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.file("20991231000000_by_hand_keys.sql", "alter table counts enable keys;");
+    p.relock();
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"_by_hand_keys\.sql\n      ! It blocks reads and writes to counts while it reads every row");
 }
 
 mod adversarial {
@@ -6177,14 +6201,14 @@ mod adversarial {
         p.exec("create table users (id int primary key)").await;
         let opts = p.opts();
         let e = reylo_migrate::init(&opts, &[], &mut |_: &str| {}).await.expect_err("no shadow database can be made");
-        assert_has!(e.0, "shadow_url");
+        assert_has!(e.message, "shadow_url");
         assert!(!p.dir.join("schema.sql").exists(), "init left schema.sql");
         assert!(!p.dir.join(reylo_migrate::lock::LOCK).exists(), "init left the lock");
         assert!(p.files().is_empty(), "init left {:?}", p.files());
         let mut said = Vec::new();
         let text = match reylo_migrate::db_introspect(&opts, &[], &mut |l: &str| said.push(l.to_string())).await {
             Ok(Ok(text)) => text,
-            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
         };
         assert_has!(text, "(?i)create table");
         assert_has!(said.join("\n"), r"^» Printing (pg_dump's output|the database's own dump), not Reylo's own SQL\n  No shadow database can be made to check Reylo's own SQL for it: [\s\S]+shadow_url[\s\S]*$");
@@ -6199,7 +6223,7 @@ mod adversarial {
         p.schema("create table users (id int primary key);");
         p.file("20261027100000_users.sql", "create table users (id int primary key);");
         let e = reylo_migrate::dry_run(&opts, &mut |_: &str| {}).await.expect_err("no shadow database can be made");
-        assert_has!(e.0, "shadow_url");
+        assert_has!(e.message, "shadow_url");
     }
 
     /// Where no shadow can be made, the schema is the dump, which makes each extension's schema before
@@ -6285,7 +6309,7 @@ mod adversarial {
         let mut said = Vec::new();
         let text = match reylo_migrate::db_introspect(&p.opts(), &["public".to_string()], &mut |l: &str| said.push(l.to_string())).await {
             Ok(Ok(text)) => text,
-            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
         };
         assert_eq!(said.join("\n"), "» Reading billing too, which public refers to");
         assert_has!(text.clone(), r"create table billing\.invoices \(");
@@ -6510,7 +6534,7 @@ mod adversarial {
         let mut said = Vec::new();
         let text = match reylo_migrate::db_introspect(&p.opts(), &public, &mut |l: &str| said.push(l.to_string())).await {
             Ok(Ok(text)) => text,
-            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
         };
         assert!(text.contains("CREATE TABLE public.users") && !text.contains("scratch") && !text.contains("empty"), "{text}");
     }
@@ -6545,7 +6569,7 @@ mod adversarial {
         let opts = p.opts();
         let mut out = Vec::new();
         let result = reylo_migrate::deploy(&opts, &mut |l: &str| out.push(l.to_string())).await;
-        let said = format!("{}\n{}", out.join("\n"), result.as_ref().err().map(|e| e.0.clone()).unwrap_or_default());
+        let said = format!("{}\n{}", out.join("\n"), result.as_ref().err().map(|e| e.message.clone()).unwrap_or_default());
         assert!(!matches!(result, Ok(0)), "{said}");
         // Postgres 19 moves "No function matches …" into a detail of its own, and both end the hint the same way.
         assert_has!(said, r"function lower\(integer\) does not exist\b.*You might need to add explicit type casts");
@@ -9710,7 +9734,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         // A second table, as an earlier version left it: each holds a migration the other lacks, and
         // one a run the other finished.
         p.exec("create table private.__reylo_migrations (like public.__reylo_migrations including all); insert into private.__reylo_migrations select * from public.__reylo_migrations; delete from public.__reylo_migrations where name like '%readers.sql'; update private.__reylo_migrations set applied_at = null where name like '%notes.sql'").await;
-        let refused = reylo_migrate::status(&p.opts(), &mut |_: &str| {}).await.unwrap_err().0;
+        let refused = reylo_migrate::status(&p.opts(), &mut |_: &str| {}).await.unwrap_err().message;
         assert_has!(refused.clone(), r"This database holds 2 of Reylo's history tables");
         assert_has!(refused.clone(), r"In public\.__reylo_migrations, 1 migration ran, at [^\n,]+\n");
         assert_has!(refused.clone(), r"In private\.__reylo_migrations, 1 migration ran, at [^\n]+, and 1 started");
@@ -10258,6 +10282,155 @@ async fn init_leaves_out_cloudflares_own_tables() {
     assert_eq!(p.rows("select * from users").await.len(), 0);
 }
 
+/// What another tool keeps in a database, beside the project's own tables, is not the project's:
+/// init leaves it out, a comparison never sees it (another database that holds it too matches
+/// init.sql), and a wipe leaves its rows. Each of `kept` is a table of the project's named or made
+/// like a tool's, which stays.
+async fn leaves_out_other_tools_objects(mut p: P, tools: &str, app: &str, gone: &str, kept: &[&str], tool_rows: &str) -> P {
+    p.exec(&format!("{app}{tools}")).await;
+    assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
+    p.output();
+    let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+    assert!(!has(&schema, gone), "{schema}");
+    for table in kept {
+        assert!(has(&schema, &format!(r"(?i)create table [^\n]*{table}")), "{table}: {schema}");
+    }
+    assert_eq!(std::fs::read_to_string(p.dir.join("migrations/init.sql")).unwrap(), schema);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    let q = P::new(p.d).await.unwrap();
+    q.exec(&format!("{app}{tools}")).await;
+    let url = std::mem::replace(&mut p.url, q.url.clone());
+    assert_eq!(p.history_push().await, 0, "{}", p.peek());
+    assert_eq!(q.history().await, ["init.sql"]);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    p.url = url;
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.rows(tool_rows).await.len(), 1);
+    p
+}
+
+/// On Postgres: Hasura's schema and its trigger on the project's table, AWS DMS's DDL capture
+/// (its table, function and event trigger), Bucardo's schema and trigger, a Slony cluster's and
+/// Zero's schemas with Zero's publications, and Neon's schema and health check. Estuary's watermarks,
+/// which its setup adds to a publication beside the project's tables, are the project's.
+#[tokio::test(flavor = "current_thread")]
+async fn init_leaves_out_other_tools_objects_on_postgres() {
+    let Some(p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    let tools = r#"
+        create schema hdb_catalog; create table hdb_catalog.event_log (id text primary key);
+        create function hdb_catalog.notify_hasura_new_order_insert() returns trigger language plpgsql as $$begin return new; end$$;
+        create trigger "notify_hasura_new_order_INSERT" after insert on orders for each row execute function hdb_catalog.notify_hasura_new_order_insert();
+        create table awsdms_ddl_audit (c_key bigserial primary key, c_time timestamp, c_user varchar(64), c_txn varchar(16), c_tag varchar(24), c_oid integer, c_name varchar(64), c_schema varchar(64), c_ddlqry text);
+        insert into awsdms_ddl_audit (c_tag) values ('CREATE TABLE');
+        create function awsdms_intercept_ddl() returns event_trigger language plpgsql as $$begin end$$;
+        create event trigger awsdms_intercept_ddl on ddl_command_end execute function awsdms_intercept_ddl();
+        create schema bucardo; create table bucardo.bucardo_delta_names (sync text, tablename text);
+        create schema "_main"; create table "_main".sl_node (no_id integer primary key); create table "_main".sl_log_1 (log_txid bigint);
+        create schema zero; create table zero.permissions (permissions json); create function zero.set_permissions_hash() returns trigger language plpgsql as $$begin return new; end$$;
+        create schema zero_0; create table zero_0."shardConfig" ("lock" boolean primary key); create table zero_0.replicas (slot text primary key);
+        create schema "zero_0/cdc"; create table "zero_0/cdc"."changeLog" (watermark text);
+        create table flow_watermarks (slot text primary key, watermark text);
+        create publication flow_publication for table flow_watermarks, orders;
+        create publication _zero_metadata_0 for table zero.permissions, zero_0.replicas;
+        create publication _zero_public_0 for table orders;
+        create function bucardo.delta_orders() returns trigger language plpgsql as $$begin return new; end$$;
+        create trigger bucardo_delta after insert on orders for each row execute function bucardo.delta_orders();
+        create schema neon_migration; create table neon_migration.migration_id (id bigint);
+        create table health_check (id pg_catalog.int4 primary key generated by default as identity, updated_at pg_catalog.timestamptz default pg_catalog.now());
+    "#;
+    let app = "create table orders (id integer primary key); create table watermarks (slot text primary key, watermark text);
+        create schema reporting; create table reporting.permissions (id integer primary key);
+        create table reporting.health_check (id pg_catalog.int4 primary key generated by default as identity, updated_at pg_catalog.timestamptz default pg_catalog.now());";
+    let mut p = leaves_out_other_tools_objects(p, tools, app, r"(?i)hdb_|hasura|awsdms|bucardo|_main|sl_node|zero|shardConfig|neon|create table (public\.)?health_check", &["orders", "watermarks", "reporting.permissions", "reporting.health_check", "flow_watermarks"], "select * from awsdms_ddl_audit").await;
+    // A change to what a publication of the project's lists keeps every table it holds.
+    let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+    p.schema(&format!("{schema}\ncreate table customers (id integer primary key);\nalter publication flow_publication add table customers;\n"));
+    assert_eq!(p.db_push().await, 0, "{}", p.peek());
+    let published: Vec<String> = p.rows("select tablename::text as t from pg_publication_tables where pubname = 'flow_publication' order by 1").await.iter().map(|r| r.text("t").to_string()).collect();
+    assert_eq!(published, ["customers", "flow_watermarks", "orders"]);
+    forget(&url).await;
+}
+
+/// On MySQL: the tables PlanetScale's Vitess keeps after a schema change, in its current and older
+/// forms, gh-ost's changelog, checkpoint and cut-over sentry, and pt-online-schema-change's and LHM's
+/// triggers on the table they copied. Each copy itself, a table named like another copy, a trigger
+/// named like pt-online-schema-change's that writes to a table of the project's, and a table named
+/// like gh-ost's changelog but defined otherwise (its name holding a backslash) are the project's.
+#[tokio::test(flavor = "current_thread")]
+async fn init_leaves_out_other_tools_objects_on_mysql() {
+    let Some(p) = P::new(Dialect::Mysql).await else { return };
+    let tools = "
+        create table `_vt_hld_6ace8bcef73211ea87e9f875a4d24e90_20200915120410_` (id integer primary key);
+        create table `_vt_HOLD_6ace8bcef73211ea87e9f875a4d24e90_20200915120410` (id integer primary key);
+        create table `_6ace8bce_f732_11ea_87e9_f875a4d24e90_20200915120410_vrepl` (id integer primary key);
+        create view `_vt_hld_7bdf9cdf084322fb98fa0986b5e35f01_20200915120410_` as select id from orders;
+        create table `_orders_ghc` (id bigint unsigned auto_increment, last_update timestamp not null default current_timestamp on update current_timestamp, hint varchar(64) charset ascii not null, value varchar(4096) charset ascii not null, primary key (id), unique key hint_uidx (hint)) auto_increment=256 comment='gh-ost changelog';
+        insert into `_orders_ghc` (hint, value) values ('heartbeat', 'now');
+        create table `_orders_ghk` (gh_ost_chk_id bigint auto_increment primary key, gh_ost_chk_timestamp bigint);
+        create table `_orders_new` (id integer primary key);
+        create trigger `pt_osc_app_orders_ins` after insert on orders for each row replace into `_orders_new` (id) values (new.id);
+        create trigger `pt_osc_app_orders_del` after delete on orders for each row delete ignore from `_orders_new` where id = old.id;
+        create table `_orders_del` (id integer auto_increment primary key) comment='ghost-cut-over-sentry';
+        create table `_ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo_n` (id integer primary key);
+        create trigger `pt_osc_app_ooooooooooooooooooooooooooooooooooooooooooooooooo_ins` after insert on `ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo` for each row replace into `_ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo_n` (id) values (new.id);
+        create table lhmn_orders (id integer primary key);
+        create trigger lhmt_ins_orders after insert on orders for each row replace into lhmn_orders (id) values (new.id);
+    ";
+    let app = "create table orders (id integer primary key); create table `ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo` (id integer primary key); create table `_audit_old` (id integer primary key); create table `_vt_notes` (id integer primary key);
+        create table order_audit (id integer primary key); create trigger `pt_osc_reports_orders_upd` after update on orders for each row replace into order_audit (id) values (new.id);
+        create table `_audit\\logs_ghc` (id integer primary key);";
+    let p = leaves_out_other_tools_objects(p, tools, app, "(?i)_vt_hld|_vt_HOLD|_vrepl|_orders_ghc|_orders_ghk|_orders_del|pt_osc_app|lhmt", &["orders", "_orders_new", "lhmn_orders", "_audit_old", "_vt_notes", "order_audit", r"_audit\\logs_ghc"], "select * from `_orders_ghc`").await;
+    let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+    assert!(has(&schema, "pt_osc_reports_orders_upd"), "{schema}");
+}
+
+/// What of the project's uses a table every comparison leaves out (a view over another tool's table
+/// or over a history table, a foreign key to one, a publication that lists one) is refused by init, naming each, since init.sql
+/// couldn't make it; and init writes nothing. An extension's view is none of the project's, and is
+/// not named (`unnamed`).
+async fn init_refuses_what_uses_a_left_out_table(mut p: P, sql: &str, named: &str, unnamed: &str) {
+    p.exec(sql).await;
+    assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 1, "{}", p.peek());
+    let out = p.output();
+    assert_has!(&out, "This database's schema uses tables Reylo leaves out");
+    assert_has!(&out, named);
+    assert!(unnamed == "^$" || !has(&out, unnamed), "{out}");
+    assert!(!p.dir.join("schema.sql").exists(), "init wrote schema.sql");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn init_refuses_what_uses_a_left_out_table_on_postgres() {
+    let Some(p) = P::new(Dialect::Postgres).await else { return };
+    let url = p.url.clone();
+    init_refuses_what_uses_a_left_out_table(
+        p,
+        "create table orders (id integer primary key); create table awsdms_ddl_audit (c_key bigserial primary key, c_tag varchar(24));
+         create view audit_summary as select count(*) as n from awsdms_ddl_audit;
+         create table _prisma_migrations (id text primary key); create table seen (migration text references _prisma_migrations (id));
+         create extension hstore; create view diagnostic_summary as select count(*) as n from awsdms_ddl_audit; alter extension hstore add view diagnostic_summary;
+         create publication app_pub for table orders, awsdms_ddl_audit;
+         create schema hdb_catalog; create table hdb_catalog.event_log (id text primary key); create publication hasura_pub for tables in schema hdb_catalog;",
+        r"constraint seen_migration_fkey on table (public\.)?seen uses table (public\.)?_prisma_migrations[\s\S]*publication app_pub uses table (public\.)?awsdms_ddl_audit[\s\S]*publication hasura_pub uses schema hdb_catalog[\s\S]*view (public\.)?audit_summary uses table (public\.)?awsdms_ddl_audit",
+        "diagnostic_summary",
+    )
+    .await;
+    forget(&url).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn init_refuses_what_uses_a_left_out_table_on_mysql() {
+    let Some(p) = P::new(Dialect::Mysql).await else { return };
+    init_refuses_what_uses_a_left_out_table(
+        p,
+        "create table orders (id integer primary key); create table _prisma_migrations (id varchar(36) primary key);
+         create view migration_count as select count(*) as n from _prisma_migrations; alter table orders add column migration varchar(36), add foreign key (migration) references _prisma_migrations (id);",
+        r"constraint orders_ibfk_1 on table orders uses table _prisma_migrations[\s\S]*view migration_count uses table _prisma_migrations",
+        "^$",
+    )
+    .await;
+}
+
 /// Outside a file of Cloudflare's runtime, which alone refuses `_cf_` names, a table named so is the
 /// project's, as is one named as Cloudflare's or Wrangler's own but defined otherwise. Litestream's
 /// tables, which it makes in every database it replicates, are not.
@@ -10311,7 +10484,7 @@ async fn a_turso_connection_left_idle_opens_again_outside_a_transaction() {
     assert_eq!(idle.rows("pragma foreign_keys").await.unwrap()[0].text("foreign_keys"), "0", "the new stream keeps the connection's pragmas");
     assert_eq!(idle.rows("select count(*) as n from t").await.unwrap()[0].text("n"), "0");
     let e = open.exec("commit").await.unwrap_err();
-    assert!(e.0.contains("idle too long"), "{e}");
+    assert!(e.message.contains("idle too long"), "{e}");
     assert_eq!(idle.rows("select count(*) as n from t").await.unwrap()[0].text("n"), "0", "the transaction was rolled back");
 }
 
