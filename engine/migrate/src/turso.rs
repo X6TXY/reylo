@@ -29,17 +29,41 @@ pub fn holds_own_sql(path: &str) -> bool {
     if hosted(path).is_some() {
         return true;
     }
+    mvcc(path) || holds_own_index(path)
+}
+
+/// Whether the file at `path` is in Turso's MVCC journal: its header's read and write versions, 255,
+/// are no SQLite's, which refuses it before its schema.
+fn mvcc(path: &str) -> bool {
+    let mut header = [0u8; 20];
+    path != ":memory:" && std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header)).is_ok() && header.starts_with(b"SQLite format 3\0") && header[18] == 255 && header[19] == 255
+}
+
+/// Whether SQLite refuses the file at `path` for an index of Turso's own in its schema.
+fn holds_own_index(path: &str) -> bool {
     if path == ":memory:" || !Path::new(path).exists() {
         return false;
-    }
-    // A file in Turso's MVCC journal: its header's read and write versions, 255, are no SQLite's, which refuses it before its schema.
-    let mut header = [0u8; 20];
-    if std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header)).is_ok() && header.starts_with(b"SQLite format 3\0") && header[18] == 255 && header[19] == 255 {
-        return true;
     }
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI;
     let Ok(db) = rusqlite::Connection::open_with_flags(path, flags) else { return false };
     db.query_row("select count(*) from sqlite_schema", [], |r| r.get::<_, i64>(0)).err().is_some_and(|e| reylo_engine::sqlite::turso_schema(&e))
+}
+
+/// Why `path` needs Turso's engine: what its file holds, else the project's SQL, as for a shadow.
+fn needs_turso(path: &str) -> String {
+    if mvcc(path) {
+        format!("{path} needs Turso's own engine, since it's in Turso's MVCC journal")
+    } else if holds_own_index(path) {
+        format!("{path} needs Turso's own engine, since it holds a full-text or vector index")
+    } else {
+        "the project's SQL needs Turso's own engine, since it holds a full-text or vector index".into()
+    }
+}
+
+/// Whether `root` is in a JavaScript project, one with a `package.json` there or in a directory above,
+/// which decides only what a refusal advises: the package resolves from `root` with no manifest too.
+fn javascript_project(root: &Path) -> bool {
+    root.ancestors().any(|d| d.join("package.json").is_file())
 }
 
 /// Whether `sql` holds an index of one of Turso's access methods, which only Turso's engine runs. An
@@ -253,7 +277,10 @@ impl Host {
             return Ok(Host { runtime, root: root.to_path_buf(), experimental });
         }
         let program = std::env::var_os("REYLO_NODE").unwrap_or_else(|| "node".into());
-        let refused = |why: &str| Error(format!("{path} is reached through the project's @tursodatabase/database, since only Turso's engine reads and writes an index `using fts`, and {why}"));
+        let refused = |why: &str| Error(format!("{}. Reylo Migrate reaches that engine through the project's @tursodatabase/database, and {why}", needs_turso(path)));
+        // Where the runtime or the package is missing outside a JavaScript project, the advice to
+        // install either fits nothing: the refusal states the limit instead.
+        let missing = |advice: String| if javascript_project(root) { refused(&advice) } else { Error(format!("{}. Reylo Migrate reaches that engine only through the JavaScript package @tursodatabase/database, which Node resolves from the project. `reylo migrate deploy` to a Turso Cloud URL needs no engine on this machine", needs_turso(path))) };
         let mut child = Command::new(&program)
             .args(["-e", SCRIPT, "--"])
             .arg(root)
@@ -264,14 +291,14 @@ impl Host {
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| refused(&format!("{} couldn't start to host it ({e}): install Node, or run the command through npm's reylo", program.to_string_lossy())))?;
+            .map_err(|e| missing(format!("{} couldn't start to host it ({e}): install Node, or run the command through npm's reylo", program.to_string_lossy())))?;
         let input = child.stdin.take();
         let output = BufReader::new(child.stdout.take().expect("a piped stdout"));
         let mut runtime = Runtime { experimental: vec![], input, output, child, next: 1 };
         match runtime.answer(0).await {
             Ok(ready) if ready.get("ready").is_some() => runtime.experimental = serde_json::from_value(ready["experimental"].clone()).unwrap_or_default(),
             Ok(_) => return Err(refused("the runtime answered nothing")),
-            Err((e, true)) => return Err(refused(&format!("the project has none ({e}): install @tursodatabase/database in the project"))),
+            Err((e, true)) => return Err(missing(format!("the project has none ({e}): install @tursodatabase/database in the project"))),
             Err((e, false)) => return Err(refused(&format!("it couldn't open the file: {e}"))),
         }
         let experimental = runtime.experimental.clone();
