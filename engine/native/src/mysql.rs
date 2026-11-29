@@ -33,6 +33,11 @@ const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
 /// already has is kept.
 const LOCK_WAIT: &str = "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)";
 
+/// The character set and collation mysql2 connects with. The connection's collation is the one a
+/// JSON_TABLE column of a character type and a CAST to CHAR take, so a statement is prepared in the
+/// collation it runs in; mysql_async's handshake asks for `utf8mb4_general_ci`.
+const NAMES: &str = "set names utf8mb4 collate utf8mb4_unicode_ci";
+
 #[derive(Default)]
 pub struct Mysql {
     connections: HashMap<u64, Connection>,
@@ -271,6 +276,8 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String), Valu
         let _ = conn.disconnect().await;
         return Err(json!({ "status": "notMysql", "server": server }));
     }
+    // A server that has no such collation is analyzed in the one the handshake gave.
+    let _ = conn.query_drop(NAMES).await;
     Ok((conn, version.unwrap_or_default()))
 }
 

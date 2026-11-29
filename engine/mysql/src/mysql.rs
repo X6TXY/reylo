@@ -235,21 +235,6 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end - start, code: 10, server_code: None }]));
     }
     let rewritten = lex::rewrite(sql, lexed, Target::Question);
-    // Text MySQL would make in the connection's collation takes the database's, asked once a
-    // session (`mysql_collation`), before the prepare checks the statement as it will run.
-    let sites = crate::mysql_collation::sites(sql, &lexed.opaque);
-    let rewritten = if sites.is_empty() {
-        rewritten
-    } else {
-        let server = match host.query(crate::structured::MYSQL_SERVER_QUERY, Vec::new(), Scope::Session)? {
-            Ok(rows) => crate::structured::Server::of(&rows),
-            Err(_) => crate::structured::Server::default(),
-        };
-        match &server.collation {
-            Some((charset, collation)) if !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => crate::mysql_collation::written(rewritten, &sites, collation),
-            _ => rewritten,
-        }
-    };
     // Asked in one round: the prepare, the mode where it decides the reading, and the columns of
     // the tables a parameter is written to.
     let raw = host.describe(&rewritten.sql);
@@ -310,6 +295,10 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 None => e.message.clone(),
             };
             let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
+            let message = match (e.code.as_deref(), &read) {
+                (Some(ILLEGAL_MIX_OF_COLLATIONS), Some(statement)) => collation_hint(message, statement, server.as_deref().ok()),
+                _ => message,
+            };
             return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() }]));
         }
     };
@@ -2927,10 +2916,31 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
         from = re;
     }
     sql.push_str(&rewritten.sql[from..]);
-    // Each text the rewrite added (`mysql_collation`) moved with the wraps before it.
+    // Each text the rewrite added moved with the wraps before it.
     let moved = |p: usize| rewritten.spans.iter().zip(&spans).filter(|((_, _, _, re), _)| *re <= p).last().map_or(p, |((_, _, _, re), (_, _, _, new_re))| p - re + new_re);
     let inserted = rewritten.inserted.iter().map(|&(at, rs, re)| (at, moved(rs), moved(re))).collect();
     lex::Rewritten { sql, order: rewritten.order, spans, inserted }
+}
+
+/// ER_CANT_AGGREGATE_2COLLATIONS, "Illegal mix of collations", as the host reports its number.
+const ILLEGAL_MIX_OF_COLLATIONS: &str = "1267";
+
+/// A refusal for a mix of collations, with how to fix it where the statement has a JSON_TABLE
+/// column of a character type that names no collation, which takes the connection's
+/// ([`crate::mysql_params::uncollated_json_columns`]): the column written with the collation of what
+/// it meets, shown with the database's, or the rows passed as a `::rows(…)` parameter, whose text
+/// takes the database's collation. The statement runs as written either way.
+fn collation_hint(message: String, statement: &Statement, server: Option<&[Vec<Value>]>) -> String {
+    let Some(mut column) = crate::mysql_params::uncollated_json_columns(statement).into_iter().next() else { return message };
+    let example = match crate::structured::Server::of(server.unwrap_or_default()).collation {
+        Some((_, collation)) => {
+            column.collation = Some(ast::ObjectName::from(vec![ast::Ident::new(collation)]));
+            (column.on_empty, column.on_error) = (None, None);
+            format!(", as `{column}` for the database's")
+        }
+        None => String::new(),
+    };
+    format!("{message}. A json_table column of a character type takes the connection's collation where it names none: write the collation of what it is compared with after its type{example}, or pass the rows as a ::rows(…) parameter")
 }
 
 /// The name mysql2 gives a server error (`err.code`), which a message prints after the server's

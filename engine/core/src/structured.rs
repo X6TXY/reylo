@@ -2812,8 +2812,8 @@ mod tests {
 
     #[test]
     fn text_the_dialects_rewrite_adds_before_a_list_moves_the_list_with_it() {
-        // MySQL's rewrite may add text the author did not write (the MySQL engine's
-        // `mysql_collation`): each list the run time writes again keeps covering its own text.
+        // A rewrite may add text the author did not write (a space between a name and the
+        // placeholder after it): each list the run time writes again keeps covering its own text.
         use crate::api::{Answer, Answers, NoDescribe, Need};
         let sql = "insert into accounts :a::rows(name varchar(9) not null, role? varchar(9) not null)";
         let added = "/* added */ ";

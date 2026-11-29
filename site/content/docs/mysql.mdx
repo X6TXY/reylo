@@ -560,7 +560,16 @@ MySQL has no `::` casts, so Reylo turns `:p::type` into MySQL's `CAST`. It also 
 
 The check rejects an integer out of range, a decimal with too many digits, and a date that doesn't exist.
 
-A `json_table` text column takes your database's collation. MySQL would give it the connection's, and comparing it with a column would fail with "Illegal mix of collations". A type that names its own `collate` is left as you wrote it. Prefer `::text` over `cast(… as char)`, which takes the connection's collation.
+A `json_table` text column takes the connection's collation. Comparing it with a column of another collation fails with "Illegal mix of collations", so name the column's:
+
+```sql
+select u.id from users u
+join json_table(:names, '$[*]' columns (
+  name varchar(40) collate utf8mb4_0900_ai_ci path '$'
+)) as j on j.name = u.name
+```
+
+A `cast(… as char)` takes the connection's collation too. Prefer `::text`, which takes the column's.
 
 ## Database errors
 

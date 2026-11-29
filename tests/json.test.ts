@@ -398,3 +398,24 @@ test("MySQL: a JSON value nothing constrains is Json, and its parameter's null i
     await own.drop();
   }
 });
+
+test("MySQL: a JSON_TABLE runs as written, its text columns in the collation of mysql2's session, and one a column of another collation refuses says how to name its own", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_table_collation", "create table people (id int primary key, name varchar(40) not null, legacy varchar(40) collate utf8mb4_unicode_ci not null); insert into people values (1, 'Ada', 'Ada'), (2, 'Alan', 'Alan')");
+  const root = project(own.url, "mysql2");
+  const table = (column: string) => `json_table(:names::json('{"type": "array", "items": {"type": "string"}}'), '$[*]' columns (${column} path '$')) as j`;
+  try {
+    const [[{ collation }]] = (await own.db.query("select @@collation_database as collation")) as [{ collation: string }[]];
+    // mysql2 connects with utf8mb4_unicode_ci, which a column of that collation compares with, as the type check's session does.
+    const legacy = await built(root, "legacy", `select p.id from people p join ${table("n varchar(40)")} on p.legacy = j.n order by p.id\n`);
+    assert.deepEqual(((await legacy.run(own.db, { names: ["Alan"] })) as object[]).map((r) => ({ ...r })), [{ id: 2 }]);
+    // A column of the database's collation refuses it, and the statement runs as written either way.
+    await assert.rejects(built(root, "name", `select p.id from people p join ${table("n varchar(40)")} on p.name = j.n\n`), new RegExp(`Illegal mix of collations .*\\. A json_table column of a character type takes the connection's collation where it names none: write the collation of what it is compared with after its type, as \`n VARCHAR\\(40\\) COLLATE ${collation} PATH '\\$'\` for the database's, or pass the rows as a ::rows\\(…\\) parameter`));
+    const named = await built(root, "named", `select p.id from people p join ${table(`n varchar(40) collate ${collation}`)} on p.name = j.n order by p.id\n`);
+    assert.deepEqual(((await named.run(own.db, { names: ["Ada"] })) as object[]).map((r) => ({ ...r })), [{ id: 1 }]);
+    const rows = await built(root, "rows", "select p.id from people p join :names::rows(name varchar(40) not null) as r on r.name = p.name order by p.id\n");
+    assert.deepEqual(((await rows.run(own.db, { names: [{ name: "Ada" }, { name: "Alan" }] })) as object[]).map((r) => ({ ...r })), [{ id: 1 }, { id: 2 }]);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});

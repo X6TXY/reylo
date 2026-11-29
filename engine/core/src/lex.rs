@@ -124,8 +124,8 @@ pub struct Rewritten {
     /// Per placeholder in text order: `(original start, original end, rewritten start, rewritten end)`.
     pub spans: Vec<(usize, usize, usize, usize)>,
     /// Text the rewrite adds that the original does not hold, in text order: `(original offset,
-    /// rewritten start, rewritten end)`, as the collation a MySQL statement's own text needs
-    /// (the MySQL engine's `mysql_collation`).
+    /// rewritten start, rewritten end)`, as the space written between a name and the placeholder
+    /// right after it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inserted: Vec<(usize, usize, usize)>,
 }
