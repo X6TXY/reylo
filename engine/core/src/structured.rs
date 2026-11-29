@@ -175,6 +175,10 @@ pub struct Server {
 /// The server's version, which names MariaDB, and the database's character set and collation.
 pub const MYSQL_SERVER_QUERY: &str = "select version(), @@character_set_database, @@collation_database";
 
+/// The name of the JSON_TABLE a MySQL `rows(…)` or `row(…)` parameter read outside an INSERT
+/// expands to, which reads its text members through a collation of its own.
+pub const MYSQL_ROWS_TABLE: &str = "reylo.j";
+
 impl Server {
     /// The facts in the rows [`MYSQL_SERVER_QUERY`] answered with.
     pub fn of(rows: &[Vec<Value>]) -> Server {
@@ -1513,13 +1517,14 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         w.push(", ");
                     }
                     let ty = if m.schema.is_some() { json_type(m, dialect) } else if binary(m, dialect) { "longtext".to_string() } else { m.ty.clone() };
-                    // A bare text member's column names the database's collation, which one that
-                    // names none would take from the connection: an insert's value then compares
-                    // with its table's columns, as in ON DUPLICATE KEY UPDATE. A member whose type
-                    // says more of its text keeps it, and a character set other than JSON's own
-                    // would convert the JSON's text into it.
+                    // An insert reads its members from the JSON_TABLE itself, so a bare text
+                    // member's column names the database's collation, which one that names none
+                    // would take from the connection: its value then compares with its table's
+                    // columns, as in ON DUPLICATE KEY UPDATE. A read takes its own collation
+                    // below. A member whose type says more of its text keeps it, and a character
+                    // set other than JSON's own would convert the JSON's text into it.
                     let collate = match &server.collation {
-                        Some((charset, collation)) if bare_text(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
+                        Some((charset, collation)) if found.insert && bare_text(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
                         _ => String::new(),
                     };
                     w.member(k, &format!("{} {ty}{collate} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
@@ -1562,13 +1567,13 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         w.push(", ");
                     }
                     let read = match &server.collation {
-                        Some((charset, collation)) if text_member(m) && !server.mariadb => format!("CONVERT(`reylo.j`.{} USING {charset}) COLLATE {collation}", q(&m.name)),
-                        _ => value(m, "`reylo.j`"),
+                        Some((charset, collation)) if text_member(m) && !server.mariadb => format!("CONVERT(`{MYSQL_ROWS_TABLE}`.{} USING {charset}) COLLATE {collation}", q(&m.name)),
+                        _ => value(m, &format!("`{MYSQL_ROWS_TABLE}`")),
                     };
                     w.member(k, &format!("{read} AS {}", q(&m.name)));
                 }
                 w.push(" FROM ");
-                table(&mut w, false, "`reylo.j`");
+                table(&mut w, false, &format!("`{MYSQL_ROWS_TABLE}`"));
                 w.push(&format!(") AS {alias}"));
             }
         }
@@ -2596,11 +2601,11 @@ mod tests {
         let my = |server: &Server| expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server).sql;
         assert_eq!(
             my(&mysql_8()),
-            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) COLLATE utf8mb4_0900_ai_ci PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
+            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
         );
-        // A member whose type names its own character set keeps its column as written, and labels
-        // take the collation as a length does.
-        let own = "select r.name from :p::rows(name varchar(40) character set latin1 not null, status enum('ready','done') not null, tags set('a','b'), label enum('x') character set latin1) r";
+        // An insert's member whose type names its own character set keeps its column as written,
+        // and labels take the collation as a length does.
+        let own = "insert into t :p::rows(name varchar(40) character set latin1 not null, status enum('ready','done') not null, tags set('a','b'), label enum('x') character set latin1)";
         let own = expand(own, find(own, Dialect::Mysql, &mysql_8()).unwrap(), Dialect::Mysql, &mysql_8()).sql;
         for column in ["`name` varchar(40) character set latin1 PATH", "`status` enum('ready','done') COLLATE utf8mb4_0900_ai_ci PATH", "`tags` set('a','b') COLLATE utf8mb4_0900_ai_ci PATH", "`label` enum('x') character set latin1 PATH"] {
             assert!(own.contains(column), "{column} in {own}");
