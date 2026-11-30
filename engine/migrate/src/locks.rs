@@ -1041,8 +1041,14 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             // A trigger leaves its table as it is.
             let trigger = matches!(s.tokens[0].upper().as_str(), "CREATE" | "DROP") && s.tokens.iter().take(8).any(|t| t.upper() == "TRIGGER") && crate::sql::gates(&s.text, Dialect::Mysql).is_empty();
             any_changed |= !crate::sql::locks_tables(s) && !crate::sql::unlocks_tables(s) && !trigger;
-            // A table renamed gives its name to what was another.
-            any_renamed |= matches!(words_of(&s.tokens).get(..2), Some([first, _]) if first == "RENAME");
+            // A table renamed gives its name to what was another: each pair `a to b`, read by its own
+            // names, and where one isn't read, every name.
+            if matches!(words_of(&s.tokens).first().map(String::as_str), Some("RENAME")) {
+                match renamed_pairs(&s.tokens) {
+                    Some(names) => renamed.extend(names),
+                    None => any_renamed = true,
+                }
+            }
             continue;
         }
         let is_itself = |key: &String| !any_renamed && !renamed.contains(key);
@@ -1227,6 +1233,24 @@ enum Rest {
 /// The statements on a partition that run apart from the algorithm they name, and read its rows or
 /// another table's.
 const PARTITION_ADMIN: &[&str] = &["EXCHANGE", "CHECK", "OPTIMIZE", "REPAIR", "ANALYZE", "IMPORT"];
+
+/// The names a MySQL `rename table a to b, c to d` gives and takes, in lowercase; None where one is
+/// qualified, or it doesn't read so.
+fn renamed_pairs(tokens: &[crate::sql::Token]) -> Option<Vec<String>> {
+    let words = words_of(tokens);
+    let at = match words.get(..2)? {
+        [rename, table] if rename == "RENAME" && (table == "TABLE" || table == "TABLES") => 2,
+        _ => return None,
+    };
+    let mut names = Vec::new();
+    for pair in tokens[at..].split(|t| t.text == ",") {
+        match pair {
+            [from, to, into] if to.upper() == "TO" && from.text != "." && into.text != "." => names.extend([unquoted(from).to_lowercase(), unquoted(into).to_lowercase()]),
+            _ => return None,
+        }
+    }
+    (!names.is_empty()).then_some(names)
+}
 
 /// Tokens as words, uppercase, and each symbol, name and string as it is written.
 fn words_of(tokens: &[crate::sql::Token]) -> Vec<String> {
@@ -2239,6 +2263,12 @@ mod tests {
         db.exec("create table free (id int)").await.unwrap();
         db.exec(&format!("drop database {name}")).await.unwrap();
         assert!(mysql_tables_made(["create table \"t\"\"t\" (id int)"]).contains("t\"t"));
+        let pairs = |s: &str| renamed_pairs(&crate::sql::tokenize(s, Dialect::Mysql));
+        assert_eq!(pairs("rename table a to `B`, c to d"), Some(vec!["a".into(), "b".into(), "c".into(), "d".into()]));
+        assert_eq!(pairs("RENAME TABLES a TO b"), Some(vec!["a".into(), "b".into()]));
+        for unread in ["rename table app.a to b", "rename table a to app.b", "rename table a", "rename user a to b", "rename table a to b c"] {
+            assert_eq!(pairs(unread), None, "{unread}");
+        }
         for rename in ["alter table a rename to b", "alter table a rename `b`", "alter table a add c int, rename as b, add d int", "alter table a rename = b", "rename table x to y, a to b", "rename tables a to b"] {
             assert!(mysql_tables_made(["create table b (id int)", rename]).is_empty(), "{rename}");
             assert!(mysql_tables_made([rename, "create table b (id int)"]).contains("b"), "{rename}");
