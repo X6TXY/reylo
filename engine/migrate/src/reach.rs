@@ -145,15 +145,15 @@ fn mysql(sql: &str) -> Option<Unreplayable> {
 /// The first statement of a MySQL file that reaches past the shadow in any reading, and the first
 /// piece that a server of some version reads in no mode.
 fn mysql_readings(sql: &str) -> (Option<Unreplayable>, Option<Unreplayable>) {
+    let pieces = crate::sql::split_statements(sql, Dialect::Mysql);
+    // The piece, and where its reading fails in the file.
     let mut unread_somewhere = None;
-    for piece in crate::sql::split_statements(sql, Dialect::Mysql) {
+    for piece in &pieces {
         for version in crate::sql::mysql_versions(&piece.text) {
-            let (mut whole, mut unread) = (false, None);
+            let (mut whole, mut failed) = (false, None);
             for tree in mysql_trees(&piece.text, version) {
                 match tree.errors.first() {
-                    Some(e) => {
-                        unread.get_or_insert_with(|| unreadable(&piece.text, Dialect::Mysql, &syntax_error(sql, piece.start + e.start as usize)));
-                    }
+                    Some(e) => failed = failed.or(Some(piece.start + e.start as usize)),
                     None => whole = true,
                 }
                 for id in mysql_statements(&tree) {
@@ -163,11 +163,11 @@ fn mysql_readings(sql: &str) -> (Option<Unreplayable>, Option<Unreplayable>) {
                 }
             }
             if !whole {
-                unread_somewhere = unread_somewhere.or(unread);
+                unread_somewhere = unread_somewhere.or(failed.map(|at| (piece, at)));
             }
         }
     }
-    (None, unread_somewhere)
+    (None, unread_somewhere.map(|(piece, at)| unreadable(&piece.text, Dialect::Mysql, &syntax_error(sql, at))))
 }
 
 /// `text` as a server of `version` reads it, under each mode that changes what its tokens are.
