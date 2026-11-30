@@ -175,10 +175,6 @@ pub struct Server {
 /// The server's version, which names MariaDB, and the database's character set and collation.
 pub const MYSQL_SERVER_QUERY: &str = "select version(), @@character_set_database, @@collation_database";
 
-/// The name of the JSON_TABLE a MySQL `rows(…)` or `row(…)` parameter read outside an INSERT
-/// expands to, which reads its text members through a collation of its own.
-pub const MYSQL_ROWS_TABLE: &str = "reylo.j";
-
 impl Server {
     /// The facts in the rows [`MYSQL_SERVER_QUERY`] answered with.
     pub fn of(rows: &[Vec<Value>]) -> Server {
@@ -1312,13 +1308,14 @@ fn text_member(m: &Member) -> bool {
     m.schema.is_none() && matches!(base, "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set")
 }
 
-/// Whether a member is text whose type is its name and its parenthesized length or labels alone:
-/// `varchar(40)`, `text`, `enum('ready','done')`, never one that names its character set.
-fn bare_text(m: &Member) -> bool {
-    let t = mysql_type(&m.ty);
-    let base = t.split(|c: char| c == '(' || c == ' ').next().unwrap_or("");
-    let rest = &t[base.len()..];
-    text_member(m) && (rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')')))
+/// Whether a MySQL type is a character type and its length alone, `varchar(40)` or `text`: not one
+/// that names its character set, and not an ENUM or a SET, whose collation decides which label a
+/// value stores.
+fn bare_text(ty: &str) -> bool {
+    let t = mysql_type(ty);
+    let base = t.split(['(', ' ']).next().unwrap_or("");
+    let rest = t[base.len()..].trim_start_matches(" varying");
+    matches!(base, "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext") && (rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')')))
 }
 
 /// What the expansion writes for `found`, standing where the author put it.
@@ -1517,14 +1514,12 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         w.push(", ");
                     }
                     let ty = if m.schema.is_some() { json_type(m, dialect) } else if binary(m, dialect) { "longtext".to_string() } else { m.ty.clone() };
-                    // An insert reads its members from the JSON_TABLE itself, so a bare text
-                    // member's column names the database's collation, which one that names none
-                    // would take from the connection: its value then compares with its table's
-                    // columns, as in ON DUPLICATE KEY UPDATE. A read takes its own collation
-                    // below. A member whose type says more of its text keeps it, and a character
-                    // set other than JSON's own would convert the JSON's text into it.
+                    // A one-row insert reads its members from the JSON_TABLE itself, so a text column's
+                    // collation is the one an upsert compares its value in: the database's, which a
+                    // column that names none would take from the connection. A character set other
+                    // than JSON's own would convert the JSON's text into it.
                     let collate = match &server.collation {
-                        Some((charset, collation)) if found.insert && bare_text(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
+                        Some((charset, collation)) if found.insert && found.one && bare_text(&ty) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
                         _ => String::new(),
                     };
                     w.member(k, &format!("{} {ty}{collate} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
@@ -1567,13 +1562,13 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         w.push(", ");
                     }
                     let read = match &server.collation {
-                        Some((charset, collation)) if text_member(m) && !server.mariadb => format!("CONVERT(`{MYSQL_ROWS_TABLE}`.{} USING {charset}) COLLATE {collation}", q(&m.name)),
-                        _ => value(m, &format!("`{MYSQL_ROWS_TABLE}`")),
+                        Some((charset, collation)) if text_member(m) && !server.mariadb => format!("CONVERT(`reylo.j`.{} USING {charset}) COLLATE {collation}", q(&m.name)),
+                        _ => value(m, "`reylo.j`"),
                     };
                     w.member(k, &format!("{read} AS {}", q(&m.name)));
                 }
                 w.push(" FROM ");
-                table(&mut w, false, &format!("`{MYSQL_ROWS_TABLE}`"));
+                table(&mut w, false, "`reylo.j`");
                 w.push(&format!(") AS {alias}"));
             }
         }
@@ -1687,14 +1682,14 @@ pub const CODE: u32 = 20;
 /// its column list. `inner` analyzes a statement that has none, given the names of the parameters
 /// cast to `nullable(…)`, which the caller may pass null for; `bare` is the analysis of the
 /// author's statement that only reports the diagnostics it is given.
-pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String]) -> Lazy<Analysis>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
+pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String], &[(usize, usize)]) -> Lazy<Analysis>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
     let refused = |e: DescriptorError| Some(bare(vec![Diagnostic { message: e.message, start: e.start, length: e.end - e.start, code: CODE, server_code: None }]));
     let found = match find(sql, dialect, &Server::default()) {
         Ok(found) => found,
         Err(e) => return refused(e),
     };
     if found.is_empty() {
-        return inner(sql, &[]);
+        return inner(sql, &[], &[]);
     }
     // On MySQL the expansion depends on the server, asked once a session.
     let server = if dialect == Dialect::Mysql {
@@ -1722,7 +1717,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                 return (Lowered { text: String::new(), placeholder: (0, 0), members: Vec::new(), lists: Vec::new() }, Some(crate::analysis::bare_of("", dialect, Vec::new())));
             }
             let (text, lowered) = probe(f, dialect, &sql[f.placeholder.0..f.placeholder.1], &server);
-            (lowered, inner(&text, &[]))
+            (lowered, inner(&text, &[], &[(0, text.len())]))
         })
         .collect();
     let tables: Vec<Lazy<Vec<TableColumn>>> = found.iter().map(|f| table_columns(f, sql, dialect, &server, host)).collect();
@@ -1743,7 +1738,8 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
     }
     let marked: Vec<String> = found.iter().filter(|f| f.nullable).map(|f| f.name.clone()).collect();
     let expanded = expand(sql, found, dialect, &server);
-    let mut analysis = inner(&expanded.sql, &marked)?;
+    let written: Vec<(usize, usize)> = expanded.lowered.iter().map(|(l, at)| (*at, at + l.text.len())).collect();
+    let mut analysis = inner(&expanded.sql, &marked, &written)?;
     let mut probed = Vec::with_capacity(probes.len());
     for (lowered, a) in probes {
         probed.push((lowered, a?));
@@ -2603,12 +2599,18 @@ mod tests {
             my(&mysql_8()),
             "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
         );
-        // An insert's member whose type names its own character set keeps its column as written,
-        // and labels take the collation as a length does.
-        let own = "insert into t :p::rows(name varchar(40) character set latin1 not null, status enum('ready','done') not null, tags set('a','b'), label enum('x') character set latin1)";
-        let own = expand(own, find(own, Dialect::Mysql, &mysql_8()).unwrap(), Dialect::Mysql, &mysql_8()).sql;
-        for column in ["`name` varchar(40) character set latin1 PATH", "`status` enum('ready','done') COLLATE utf8mb4_0900_ai_ci PATH", "`tags` set('a','b') COLLATE utf8mb4_0900_ai_ci PATH", "`label` enum('x') character set latin1 PATH"] {
-            assert!(own.contains(column), "{column} in {own}");
+        // A one-row insert's text columns alone take the collation: not a label list, not a type
+        // that names its character set, and no column of a many-row insert or of a read.
+        let members = "(a varchar(40) not null, b char varying(9), c text, d enum('x','y'), e set('x'), f varchar(9) character set latin1, g int)";
+        let of = |sql: &str, server: &Server| expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server).sql;
+        let one = of(&format!("insert into t :p::row{members}"), &mysql_8());
+        for column in ["`a` varchar(40) COLLATE utf8mb4_0900_ai_ci PATH", "`b` char varying(9) COLLATE utf8mb4_0900_ai_ci PATH", "`c` text COLLATE utf8mb4_0900_ai_ci PATH", "`d` enum('x','y') PATH", "`e` set('x') PATH", "`f` varchar(9) character set latin1 PATH", "`g` int PATH"] {
+            assert!(one.contains(column), "{column} in {one}");
+        }
+        assert!(!of(&format!("insert into t :p::rows{members}"), &mysql_8()).contains("COLLATE"));
+        let latin1 = Server::of(&[vec![serde_json::json!("8.4.11"), serde_json::json!("latin1"), serde_json::json!("latin1_swedish_ci")]]);
+        for server in [&latin1, &mariadb(), &Server::default()] {
+            assert!(!of(&format!("insert into t :p::row{members}"), server).contains("COLLATE"));
         }
         // Without the collation (a server that did not say), the column as it is.
         assert!(my(&Server::default()).contains("(SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`x` AS `x`, "));
@@ -2631,7 +2633,7 @@ mod tests {
         assert_eq!(f.alias.as_deref(), Some("new"));
         assert_eq!(
             expand(sql, vec![f], Dialect::Mysql, &mysql_8()).sql,
-            "insert into t (`id`, `x`) SELECT new.`id`, new.`x` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) COLLATE utf8mb4_0900_ai_ci PATH '$.\"x\"' ERROR ON ERROR)) AS new ORDER BY new.`reylo.n` on duplicate key update x = new.x"
+            "insert into t (`id`, `x`) SELECT new.`id`, new.`x` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) PATH '$.\"x\"' ERROR ON ERROR)) AS new ORDER BY new.`reylo.n` on duplicate key update x = new.x"
         );
         // Without AS the next word is the statement's, and without an alias the parameter names the table.
         let f = one("insert into t :p::rows(id bigint) on duplicate key update id = p.id", Dialect::Mysql);
@@ -2785,7 +2787,7 @@ mod tests {
         for _ in 0..4 {
             let host = Host::new(&answers);
             let seen = std::cell::RefCell::new(Vec::new());
-            let inner = |s: &str, _: &[String]| {
+            let inner = |s: &str, _: &[String], _: &[(usize, usize)]| {
                 seen.borrow_mut().push(s.to_string());
                 Some(crate::analysis::bare_of(s, dialect, Vec::new()))
             };
@@ -2851,7 +2853,7 @@ mod tests {
             let mut answers: Answers<NoDescribe> = Answers::new();
             for _ in 0..4 {
                 let host = Host::new(&answers);
-                let inner = |s: &str, _: &[String]| {
+                let inner = |s: &str, _: &[String], _: &[(usize, usize)]| {
                     let mut a = crate::analysis::bare_of(s, Dialect::Mysql, Vec::new());
                     if add {
                         a.rewritten.sql = format!("{added}{}", a.rewritten.sql);

@@ -104,6 +104,50 @@
         }
       }
     },
+    "create_user.sql": {
+      "028c112d0158d82c": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            },
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "params": "Query { name: &'a str, email: Option<&'a str> }",
+          "returns": "u64"
+        }
+      }
+    },
     "create_users_with_posts.sql": {
       "10ff605a89421945": {
         "descriptor": {
@@ -2798,6 +2842,46 @@
     }
   },
   "mysql": {
+    "create_user.sql": {
+      "028c112d0158d82c": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-8",
+                "size": {
+                  "unit": "byte",
+                  "max": 65535
+                },
+                "label": "text"
+              }
+            },
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "size": {
+                  "max": 255
+                },
+                "label": "varchar"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "params": "Query { name: &'a str, email: Option<&'a str> }",
+          "returns": "u64"
+        }
+      }
+    },
     "create_users.sql": {
       "05b19db9ee7b07a7": {
         "descriptor": {
@@ -4397,6 +4481,40 @@
     }
   },
   "sqlite": {
+    "create_user.sql": {
+      "028c112d0158d82c": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-8",
+                "ill_formed": true
+              }
+            },
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-8",
+                "ill_formed": true
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "params": "Query { name: &'a str, email: Option<&'a str> }",
+          "returns": "u64"
+        }
+      }
+    },
     "create_users.sql": {
       "8304e463c82bd1a0": {
         "descriptor": {
@@ -5828,6 +5946,50 @@
     }
   },
   "clickhouse": {
+    "create_user.sql": {
+      "cafa6cbd74b2cfb7": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "unsigned": true,
+                "label": "UInt32"
+              }
+            },
+            {
+              "name": "name",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-8",
+                "ill_formed": true,
+                "label": "String"
+              }
+            },
+            {
+              "name": "email",
+              "type": {
+                "kind": "text",
+                "encoding": "UTF-8",
+                "ill_formed": true,
+                "label": "String"
+              },
+              "nullable": true
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "error": "The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver."
+        }
+      }
+    },
     "get_user.sql": {
       "93f8e7928d0434c8": {
         "descriptor": {

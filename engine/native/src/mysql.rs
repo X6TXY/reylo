@@ -33,17 +33,40 @@ const BRIDGE_ATTRIBUTE: &str = "reylo_bridge";
 /// already has is kept.
 const LOCK_WAIT: &str = "set session lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)";
 
-/// The character set and collation mysql2 connects with, which every connection that analyzes
-/// runs, the Rust crate's included, so that the two type checks agree. The connection's collation
-/// is the one a JSON_TABLE column of a character type and a CAST to CHAR take, so a statement is
-/// prepared in the collation it runs in on mysql2; mysql_async's handshake asks for
-/// `utf8mb4_general_ci`.
-const NAMES: &str = "set names utf8mb4 collate utf8mb4_unicode_ci";
+/// The session a host's statements are analyzed in. The connection's collation is the one a
+/// JSON_TABLE column of a character type and a CAST to CHAR take, and mysql_async's handshake asks
+/// for `utf8mb4_general_ci`, which neither host's driver runs in by default.
+#[derive(Clone, Copy)]
+pub enum Names {
+    /// mysql2's, for the type check.
+    Mysql2,
+    /// sqlx 0.9's, for a Rust build: the server's own collation for utf8mb4.
+    Sqlx,
+}
 
-/// [`NAMES`] run on a connection that analyzes. A server that has no such collation is analyzed in
-/// the one the handshake gave.
-pub async fn names(conn: &mut Conn) {
-    let _ = conn.query_drop(NAMES).await;
+impl Names {
+    fn statement(self) -> &'static str {
+        match self {
+            Names::Mysql2 => "set names utf8mb4 collate utf8mb4_unicode_ci",
+            Names::Sqlx => "set names utf8mb4",
+        }
+    }
+
+    /// Sets a connection that analyzes up. A server that refuses is analyzed as the handshake left it.
+    pub async fn set(self, conn: &mut Conn) {
+        let _ = conn.query_drop(self.statement()).await;
+    }
+
+    /// What names the analyses made in the session, in `reylo/.cache/` beside the statement and the
+    /// schema ([`Program::fingerprint`]): one made in another collation is another analysis.
+    pub fn cache_fingerprint(self) -> String {
+        // The type check's is its sources' alone, which hold its session.
+        let session: &[u64] = match self {
+            Names::Mysql2 => &[],
+            Names::Sqlx => &[crate::fnv(self.statement().as_bytes())],
+        };
+        crate::cache_fingerprint(crate::engines::mysql::FINGERPRINT, session)
+    }
 }
 
 #[derive(Default)]
@@ -84,7 +107,7 @@ impl Connection {
     /// The connection opened again where the server dropped it, as the old one is.
     async fn reopen(&mut self) -> Result<(), Value> {
         let mut conn = connect(&self.url, self.bridge.as_deref()).await?.0;
-        names(&mut conn).await;
+        Names::Mysql2.set(&mut conn).await;
         if let Some(setup) = &self.setup {
             mysql_async::prelude::Queryable::query_drop(&mut conn, setup).await.map_err(|e| json!({ "status": "unreachable", "message": e.to_string() }))?;
         }
@@ -128,7 +151,7 @@ pub struct Session {
 impl Session {
     pub async fn open(url: &str) -> Result<Session, Failure> {
         let (mut conn, version) = open(url).await?;
-        names(&mut conn).await;
+        Names::Mysql2.set(&mut conn).await;
         let setup = lock_wait(&mut conn).await;
         Ok(Session { connection: Connection { conn, url: url.to_string(), bridge: None, answers: AnswerCache::until_cleared(), setup }, version })
     }
@@ -151,13 +174,6 @@ impl Session {
     }
 }
 
-/// What names this program's analyses in `reylo/.cache/` beside the statement and the schema
-/// ([`Program::fingerprint`]), whichever host writes them: this program for the type check, or a Rust
-/// build (reylo-build).
-pub fn cache_fingerprint() -> String {
-    crate::cache_fingerprint(crate::engines::mysql::FINGERPRINT, &[])
-}
-
 /// The schema's fingerprint, read over `conn` as every host reads it, each value as mysql2 decodes
 /// it, so that each reads the entries the others write ([`crate::Schema`],
 /// [`crate::engines::mysql::schema_fingerprint`]).
@@ -171,7 +187,7 @@ impl Program for Mysql {
     }
 
     fn fingerprint(&self) -> String {
-        cache_fingerprint()
+        Names::Mysql2.cache_fingerprint()
     }
 
     async fn serve(&mut self, request: &Value) -> Option<Value> {
@@ -184,7 +200,7 @@ impl Program for Mysql {
                 let bridge = request["bridge"].as_str().map(String::from);
                 match connect(url, bridge.as_deref()).await {
                     Ok((mut conn, version)) => {
-                        names(&mut conn).await;
+                        Names::Mysql2.set(&mut conn).await;
                         let setup = lock_wait(&mut conn).await;
                         self.next += 1;
                         self.connections.insert(self.next, Connection { conn, url: url.to_string(), bridge, answers: AnswerCache::until_cleared(), setup });

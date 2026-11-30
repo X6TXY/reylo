@@ -139,12 +139,12 @@ const MAY_RETURN_ROWS: &[&str] = &["analyze", "cache", "check", "checksum", "des
 /// placeholder by default and one without escapes; `"email"` is a string or a column), the mode
 /// decides, asked of the session, and both the placeholders and the parser's tree are read by it.
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
-    crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked| analyze_text_plain(sql, host, marked), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
+    crate::structured::analyze(sql, Dialect::Mysql, host, &|sql, marked, written| analyze_text_plain(sql, host, marked, written), &|diagnostics| crate::analysis::bare_of(sql, Dialect::Mysql, diagnostics))
 }
 
 /// The analysis of a statement without structured parameters; `marked` names the parameters cast
-/// to `nullable(…)`.
-fn analyze_text_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
+/// to `nullable(…)`, and `written` is the text the expansion of a structured parameter wrote.
+fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usize, usize)]) -> Lazy<Analysis> {
     let read = |text| lex::lex_mysql(sql, lex::Named::Dialect, text);
     let first = read(MysqlText::default());
     let alike = MysqlText::ALL.iter().all(|&text| read(text) == first);
@@ -181,7 +181,7 @@ fn analyze_text_plain(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysi
     if !repeated.is_empty() {
         return Some(crate::analysis::bare(sql, &lexed, Dialect::Mysql, repeated));
     }
-    analyze(sql, &lexed, text, host, marked).map(|analysis| Analysis { sql_mode: text.filter(|_| !alike), ..analysis })
+    analyze(sql, &lexed, text, host, marked, written).map(|analysis| Analysis { sql_mode: text.filter(|_| !alike), ..analysis })
 }
 
 /// How a session of this reading reads a statement: a backslash escapes only where it does there,
@@ -206,8 +206,9 @@ impl SessionDialect {
 }
 
 /// `text` is how the session reads its strings, `None` where it would not say and the statement
-/// turns on it; `marked` names the parameters cast to `nullable(…)`.
-pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, marked: &[String]) -> Lazy<Analysis> {
+/// turns on it; `marked` names the parameters cast to `nullable(…)`, and `written` is the text the
+/// expansion of a structured parameter wrote.
+pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, marked: &[String], written: &[(usize, usize)]) -> Lazy<Analysis> {
     let dialect = SessionDialect(text.unwrap_or_default(), true, false);
     // What the engine prints of the statement, for the probes it describes, writes its strings
     // as the session reads them back.
@@ -297,7 +298,10 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             };
             let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
             let message = match (e.code.as_deref(), &read) {
-                (Some(code), Some(statement)) if MIXED_COLLATIONS.contains(&code) => collation_hint(message, statement, server.as_deref().ok()),
+                (Some(code), Some(statement)) if MIXED_COLLATIONS.contains(&code) => {
+                    let expanded = |at: usize| written.iter().any(|&(start, end)| (start..end).contains(&rewritten.to_original(at)));
+                    collation_hint(message, statement, &rewritten.sql, &expanded, server.as_deref().ok())
+                }
                 _ => message,
             };
             return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() }]));
@@ -2938,11 +2942,19 @@ const MIXED_COLLATIONS: [&str; 3] = ["1267", "1270", "1271"];
 
 /// A refusal for a mix of collations, with how to fix it where the statement has a JSON_TABLE
 /// column of a character type that names no collation, which takes the connection's
-/// ([`crate::mysql_params::uncollated_json_columns`]): the column written with the collation of what
+/// ([`crate::mysql_params::uncollated_json_columns`]), in text the author wrote (`expanded` says
+/// whether the byte of `sql` is in a structured parameter's expansion): the column written with the collation of what
 /// it meets, shown with the database's, or the rows passed as a `::rows(…)` parameter, whose text
 /// takes the database's collation. The statement runs as written either way.
-fn collation_hint(message: String, statement: &Statement, server: Option<&[Vec<Value>]>) -> String {
-    let Some(mut column) = crate::mysql_params::uncollated_json_columns(statement).into_iter().next() else { return message };
+fn collation_hint(message: String, statement: &Statement, sql: &str, expanded: &dyn Fn(usize) -> bool, server: Option<&[Vec<Value>]>) -> String {
+    // The byte a column's path starts at, which the parser gives by its line and its character in
+    // it: a value has a place, where a name has none.
+    let at = |line: u64, column: u64| {
+        let start: usize = sql.split_inclusive('\n').take(line.saturating_sub(1) as usize).map(str::len).sum();
+        start + sql[start..].chars().take(column.saturating_sub(1) as usize).map(char::len_utf8).sum::<usize>()
+    };
+    let author = |c: &ast::JsonTableNamedColumn| !expanded(at(c.path.span.start.line, c.path.span.start.column));
+    let Some(mut column) = crate::mysql_params::uncollated_json_columns(statement).into_iter().find(author) else { return message };
     // A character set other than JSON's own would convert the JSON's text into it.
     let example = match crate::structured::Server::of(server.unwrap_or_default()).collation {
         Some((charset, collation)) if charset.eq_ignore_ascii_case("utf8mb4") => {
