@@ -41,6 +41,8 @@ impl Token {
 pub struct Statement {
     /// The statement's text as written, without its `;`.
     pub text: String,
+    /// Where it starts in the text it was split from.
+    pub start: usize,
     /// Its tokens, comments and whitespace left out.
     pub tokens: Vec<Token>,
 }
@@ -300,7 +302,8 @@ fn split(sql: &str, dialect: Dialect, tokens: &[Token], openings: &[(usize, usiz
     let mut current: Vec<Token> = Vec::new();
     let flush = |current: &mut Vec<Token>, from: usize, end: usize, statements: &mut Vec<Statement>| {
         if !current.is_empty() {
-            statements.push(Statement { text: sql[from..end].trim_matches(|c: char| c.is_ascii_whitespace()).to_string(), tokens: std::mem::take(current) });
+            let text = sql[from..end].trim_ascii_start();
+            statements.push(Statement { text: text.trim_ascii_end().to_string(), start: end - text.len(), tokens: std::mem::take(current) });
         }
     };
     for k in 0..tokens.len() {
@@ -599,7 +602,7 @@ pub(crate) fn mysql_versions(sql: &str) -> Vec<u32> {
 
 /// A statement's text on one line, as [`quoted`] shows it.
 pub fn shown(text: &str, dialect: Dialect) -> String {
-    quoted(&Statement { text: text.to_string(), tokens: tokenize(text, dialect) })
+    quoted(&Statement { text: text.to_string(), start: 0, tokens: tokenize(text, dialect) })
 }
 
 /// The statement on one line, as written but for its spacing, its first 16 tokens of a long one,

@@ -51,15 +51,34 @@ fn postgres(sql: &str) -> Option<Unreplayable> {
             let end = if raw.stmt_len > 0 { (at + raw.stmt_len as usize).min(sql.len()) } else { sql.len() };
             Some(refused(&sql[at..end], Dialect::Postgres, why, Some(instead)))
         }),
-        Err(syntax::postgres::Error::Parse(e) | syntax::postgres::Error::Scan(e)) => {
+        Err(e) => {
             // The statement shown is the one the first error falls in, as the lossless tree places it.
             let tree = syntax::postgres::parse_tree(sql);
             let spans = syntax::statements(syntax::Dialect::Postgres, &tree);
-            let at = tree.errors.first().map_or(0, |e| e.start);
-            let piece = spans.iter().rev().find(|(start, _)| *start <= at).or(spans.first()).map_or(sql, |(start, end)| &sql[*start as usize..*end as usize]);
-            Some(refused(piece, Dialect::Postgres, format!("Reylo can't read it as Postgres ({e}), so it can't tell that it stays in the shadow"), Some(Instead::Rewrite)))
+            let at = tree.errors.first().map(|e| e.start);
+            let piece = spans.iter().rev().find(|(start, _)| at.is_some_and(|at| *start <= at)).or(spans.first()).map_or(sql, |(start, end)| &sql[*start as usize..*end as usize]);
+            let why = match e {
+                syntax::postgres::Error::TooDeep => "it nests too deeply".to_string(),
+                _ => at.map_or("a syntax error".to_string(), |at| syntax_error(sql, at as usize)),
+            };
+            Some(unreadable(piece, Dialect::Postgres, &why))
         }
     })
+}
+
+/// The refusal of a statement the parser can't read. It says where, and never what the parser met
+/// there: its message quotes the text, a password's string included, and a refusal is printed,
+/// logged and compiled into an app.
+fn unreadable(statement: &str, d: Dialect, why: &str) -> Unreplayable {
+    let language = if d == Dialect::Mysql { "MySQL" } else { "Postgres" };
+    refused(statement, d, format!("Reylo can't read it as {language} ({why}), so it can't tell that it stays in the shadow"), Some(Instead::Rewrite))
+}
+
+fn syntax_error(sql: &str, at: usize) -> String {
+    let before = &sql.as_bytes()[..at.min(sql.len())];
+    let line = before.iter().rposition(|b| *b == b'\n').map_or(0, |k| k + 1);
+    let column = String::from_utf8_lossy(&before[line..]).chars().count() + 1;
+    format!("a syntax error at line {}, column {column}", before.iter().filter(|b| **b == b'\n').count() + 1)
 }
 
 /// The objects every database of a Postgres server shares, which the shared catalogs hold.
@@ -130,23 +149,14 @@ fn mysql_readings(sql: &str) -> (Option<Unreplayable>, Option<Unreplayable>) {
     for piece in crate::sql::split_statements(sql, Dialect::Mysql) {
         for version in crate::sql::mysql_versions(&piece.text) {
             let (mut whole, mut unread) = (false, None);
-            for bits in 0..8u8 {
-                let options = syntax::mysql::Options { version, ansi_quotes: bits & 1 != 0, backslash_escapes: bits & 2 == 0, ignore_space: bits & 4 != 0, ..Default::default() };
-                let tree = syntax::mysql::parse_tree_with(&piece.text, options);
-                // Each error is the statement's it falls in, which holds the tokens a repair took
-                // out, or the one before it: an error at the end of the text is the last one's. A
-                // statement with none is read, whatever its neighbours hold.
-                let spans = syntax::statements(syntax::Dialect::Mysql, &tree);
-                let owner = |at: u32| spans.partition_point(|(start, _)| *start <= at).saturating_sub(1);
-                let broken: Vec<usize> = tree.errors.iter().map(|e| owner(e.start)).collect();
+            for tree in mysql_trees(&piece.text, version) {
                 match tree.errors.first() {
                     Some(e) => {
-                        let why = format!("Reylo can't read it as MySQL ({}), so it can't tell that it stays in the shadow", e.message);
-                        unread.get_or_insert_with(|| refused(&piece.text, Dialect::Mysql, why, Some(Instead::Rewrite)));
+                        unread.get_or_insert_with(|| unreadable(&piece.text, Dialect::Mysql, &syntax_error(sql, piece.start + e.start as usize)));
                     }
                     None => whole = true,
                 }
-                for id in outermost(&tree, syntax::Dialect::Mysql, "Statement").into_iter().filter(|id| !broken.contains(&owner(tree.node(*id).start))) {
+                for id in mysql_statements(&tree) {
                     if let Some((why, instead)) = mysql_reach(&tree, id) {
                         return (Some(refused(tree.slice(id), Dialect::Mysql, why, instead)), None);
                     }
@@ -160,14 +170,26 @@ fn mysql_readings(sql: &str) -> (Option<Unreplayable>, Option<Unreplayable>) {
     (None, unread_somewhere)
 }
 
+/// `text` as a server of `version` reads it, under each mode that changes what its tokens are.
+fn mysql_trees(text: &str, version: u32) -> impl Iterator<Item = Tree<'_>> {
+    (0..8u8).map(move |bits| syntax::mysql::parse_tree_with(text, syntax::mysql::Options { version, ansi_quotes: bits & 1 != 0, backslash_escapes: bits & 2 == 0, ignore_space: bits & 4 != 0, ..Default::default() }))
+}
+
+/// The statements the tree holds read with no error. An error is the statement's it falls in, which
+/// holds the tokens a repair took out, or the one before it: an error at the end of the text is the
+/// last one's. A statement with none is read, whatever its neighbours hold.
+fn mysql_statements(tree: &Tree<'_>) -> Vec<NodeId> {
+    let spans = syntax::statements(syntax::Dialect::Mysql, tree);
+    let owner = |at: u32| spans.partition_point(|(start, _)| *start <= at).saturating_sub(1);
+    let broken: Vec<usize> = tree.errors.iter().map(|e| owner(e.start)).collect();
+    outermost(tree, syntax::Dialect::Mysql, "Statement").into_iter().filter(|id| !broken.contains(&owner(tree.node(*id).start))).collect()
+}
+
 /// Whether the MySQL file grants or revokes a privilege on one of the database's objects, which a
-/// shadow replays.
+/// shadow replays, in any reading.
 pub fn grants_on_objects(sql: &str) -> bool {
-    let tree = syntax::mysql::parse_tree(sql);
-    outermost(&tree, syntax::Dialect::Mysql, "Statement").into_iter().any(|id| {
-        let granted = tree.children(id).first().is_some_and(|c| matches!(syntax::mysql::kind_name(tree.node(*c).kind), "GrantStmt" | "RevokeStmt"));
-        granted && mysql_reach(&tree, id).is_none()
-    })
+    let grants = |tree: &Tree<'_>, id: NodeId| tree.children(id).first().is_some_and(|c| matches!(syntax::mysql::kind_name(tree.node(*c).kind), "GrantStmt" | "RevokeStmt")) && mysql_reach(tree, id).is_none();
+    crate::sql::split_statements(sql, Dialect::Mysql).iter().any(|piece| crate::sql::mysql_versions(&piece.text).into_iter().any(|version| mysql_trees(&piece.text, version).any(|tree| mysql_statements(&tree).into_iter().any(|id| grants(&tree, id)))))
 }
 
 fn mysql_reach(tree: &Tree<'_>, statement: NodeId) -> Option<(String, Option<Instead>)> {
@@ -330,6 +352,9 @@ mod tests {
         assert!(grants_on_objects("create table t (id int); grant select on t to 'reader'@'%'"));
         assert!(!grants_on_objects("create table grants (id int); insert into grants values (1)"));
         assert!(!grants_on_objects("grant select on app.t to 'reader'@'%'"));
+        // As any server reads it, under any mode.
+        assert!(grants_on_objects("/*!90000 grant select on t to 'reader'@'%' */"));
+        assert!(grants_on_objects(r"set sql_mode = 'NO_BACKSLASH_ESCAPES'; select '\'; grant select on t to r; select '"));
         assert_eq!(names("create table app.users (id int)", m).as_deref(), Some("app"));
         assert_eq!(shadow_problem("create table users (id int)", m), None);
         // A `from` that takes a value, not a table.
@@ -428,11 +453,31 @@ mod tests {
         // the repair of `start replica` reads `start transaction`.
         for sql in ["change replication source to source_host = 'x'", "start replica", "create server s foreign data wrapper mysql options (host 'x')", "selec 1"] {
             let u = unreplayable(sql, Dialect::Mysql).unwrap_or_else(|| panic!("{sql}"));
-            assert!(u.why.starts_with("Reylo can't read it as MySQL ("), "{sql}: {}", u.why);
+            assert!(u.why.starts_with("Reylo can't read it as MySQL (a syntax error at line 1, column "), "{sql}: {}", u.why);
             assert_eq!(u.instead, Some(Instead::Rewrite), "{sql}");
         }
         // The statement it can't read, among those it can.
         assert_eq!(unreplayable("create table a (id int); start replica; insert into a values (1)", Dialect::Mysql).unwrap().statement, "start replica");
+    }
+
+    #[test]
+    fn a_refusal_says_where_it_cant_read_and_never_what_is_there() {
+        // A parser's message quotes the text it met, which may be a password or a connection string.
+        for (sql, d, place) in [
+            ("create table t (id int);\n\ncreate rol app\n  'hunter2' login", Dialect::Postgres, "line 3, column 8"),
+            ("create role app password hunter2", Dialect::Postgres, "line 1, column 26"),
+            ("select 'hunter2", Dialect::Postgres, "line 1, column 8"),
+            ("create subscription é connection hunter2", Dialect::Postgres, "line 1, column 34"),
+            ("create table t (id int);\ncreate user r identified by password hunter2", Dialect::Mysql, "line 2, column 38"),
+            ("create server s foreign data wrapper mysql options (password 'hunter2')", Dialect::Mysql, "line 1, column 8"),
+            ("start replica user = 'r' password = 'hunter2'", Dialect::Mysql, "line 1, column 7"),
+        ] {
+            let u = unreplayable(sql, d).unwrap_or_else(|| panic!("{sql}"));
+            assert!(u.why.contains(&format!("(a syntax error at {place})")), "{sql}: {}", u.why);
+            assert!(!format!("{u:?}").contains("hunter2"), "{sql}: {u:?}");
+        }
+        let deep = format!("select 1{}", " + 1".repeat(20_000));
+        assert!(unreplayable(&deep, Dialect::Postgres).unwrap().why.contains("(it nests too deeply)"));
     }
 
     #[test]
@@ -452,7 +497,7 @@ mod tests {
         assert_eq!((u.statement.as_str(), u.instead), ("selec 1", Some(Instead::Rewrite)));
         let rule = unreplayable("create rule r as on insert to t do also (insert into a values (1); insert into b values (2)); create table u (id int); selec 2", Dialect::Postgres).unwrap();
         assert_eq!(rule.statement, "selec 2");
-        assert!(u.why.starts_with("Reylo can't read it as Postgres (syntax error at or near"), "{}", u.why);
+        assert_eq!(u.why, "Reylo can't read it as Postgres (a syntax error at line 1, column 26), so it can't tell that it stays in the shadow");
         // A schema's own statements are read with it.
         assert!(shadow_problem("create schema s grant create on database app to bob", Dialect::Postgres).is_some());
         // SQLite runs each statement on its own, so one it can't read hides none after it.
