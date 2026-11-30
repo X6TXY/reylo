@@ -5596,6 +5596,184 @@ async fn a_mysql_change_past_the_instant_limits_blocks_under_lock_tables() {
     }
 }
 
+/// What a file does under `lock tables`, as its dry run says it: each `alter table` as MySQL answers for
+/// it, whatever algorithm, lock or new name it gives, and one that can't be tried is said to be one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    let plain = |name: &str, columns: &str| format!("create table {name} (id int not null, {columns}, primary key (id));\n");
+    let keyed = |name: &str| format!("create table {name} (id int not null, v int, primary key (id), key (v)) engine=myisam;\n");
+    let base = [plain("users", "v int"), plain("posts", "v int"), keyed("counts"), keyed("calm"), "create table parts (id int not null, primary key (id)) partition by range (id) (partition p0 values less than (10));\n".to_string()];
+    let checked = |name: &str, engine: &str| format!("create table {name} (id int not null, v int, primary key (id), constraint {name}_v check (v < 100)) engine={engine};\n");
+    let base = [&base[..], &[checked("kept", "innodb"), checked("copied", "myisam"), plain("pairs", "a int, b bigint"), "create table child (id int not null, p int, primary key (id), key child_p (p), constraint child_f foreign key (p) references posts (id));\n".to_string()]].concat();
+    p.schema(&base.concat());
+    for (n, table) in base.iter().enumerate() {
+        p.file(&format!("2026010100000{n}_base.sql"), table);
+    }
+    // Rows under a disabled index, which `enable keys` builds again from every row.
+    p.file("20260101000105_off.sql", "alter table counts disable keys;");
+    p.file("20260101000106_rows.sql", "insert into counts values (1, 1), (2, 2);");
+    p.file("20260101000107_rows.sql", "insert into calm values (1, 1), (2, 2);");
+    p.relock();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    let rewrites = "rewrites users, copying every row while it blocks reads and writes to it";
+    let reads = "blocks reads and writes to users while it reads every row";
+    let untried = "may block reads and writes to users while it reads every row: it couldn't be tried as written on an empty copy";
+    let cases = [
+        // A statement that renames its table.
+        ("rename to people", plain("people", "v int"), None),
+        ("rename as people", plain("people", "v int"), None),
+        ("rename people", plain("people", "v int"), None),
+        ("rename to people, modify column v bigint", plain("people", "v bigint"), Some(rewrites)),
+        ("modify column v bigint, rename = people", plain("people", "v bigint"), Some(rewrites)),
+        ("rename column v to w", plain("users", "w int"), None),
+        // One that names its own algorithm or lock, which MySQL takes over the one it is tried with.
+        ("modify column v bigint, algorithm=copy", plain("users", "v bigint"), Some(rewrites)),
+        ("modify column v bigint, lock=shared", plain("users", "v bigint"), Some(rewrites)),
+        ("modify column v bigint, lock = exclusive", plain("users", "v bigint"), Some(rewrites)),
+        ("modify column v bigint /*!50000 , algorithm copy */", plain("users", "v bigint"), Some(rewrites)),
+        ("modify column v bigint /*!90000 , algorithm=instant */", plain("users", "v bigint"), Some(rewrites)),
+        ("algorithm=default, modify column v bigint, lock=default", plain("users", "v bigint"), Some(rewrites)),
+        ("add column n int, algorithm=copy", plain("users", "v int, n int"), Some(reads)),
+        ("add column n int, algorithm=copy, algorithm=instant", plain("users", "v int, n int"), None),
+        ("add index kv (v), algorithm=inplace", plain("users", "v int, key kv (v)"), Some(untried)),
+        ("add index kv (v)", plain("users", "v int, key kv (v)"), Some(reads)),
+        ("add column n int, algorithm=inplace", plain("users", "v int, n int"), Some(untried)),
+        // One the grammar doesn't read is tried as its text.
+        ("add column n int invisible", plain("users", "v int, n int invisible"), None),
+        ("modify column v bigint invisible", plain("users", "v bigint invisible"), Some(rewrites)),
+        ("add column n int invisible, lock=shared", plain("users", "v int, n int invisible"), Some(untried)),
+        ("comment 'x', lock=exclusive", plain("users", "v int").replace("));", ")) comment='x';"), Some(untried)),
+        ("add column n int, lock=default", plain("users", "v int, n int"), None),
+        ("add column n int", plain("users", "v int, n int"), None),
+        // One that needs what an earlier statement of the file made, which the copy lacks.
+        ("add column n int;\nalter table users modify column n bigint", plain("users", "v int, n bigint"), Some(untried)),
+        ("rename to people;\nalter table people modify column v bigint", plain("people", "v bigint"), Some("may block reads and writes to people while it reads every row: it couldn't be tried as written on an empty copy")),
+    ];
+    let mut tries: Vec<(String, String, String, Option<String>)> = cases.iter().map(|(change, users, says)| ("users".to_string(), change.to_string(), format!("{users}{}", base[1..].concat()), says.map(String::from))).collect();
+    // `enable keys` rebuilds the keys that are disabled as it runs, and has nothing to do for the rest.
+    for (table, change, says) in [("counts", "enable keys", true), ("counts", "disable keys", false), ("counts", "enable keys, disable keys", false), ("calm", "enable keys", false), ("calm", "disable keys", false), ("calm", "disable keys;\nalter table calm enable keys", true), ("counts", "enable keys;\nalter table counts enable keys", true)] {
+        tries.push((table.into(), change.into(), base.concat(), says.then(|| format!("blocks reads and writes to {table} while it reads every row"))));
+    }
+    // A check dropped, which another engine than InnoDB copies the table for; the copy it is tried on
+    // holds its checks under names of its own.
+    let (of_kept, of_copied) = (", constraint kept_v check (v < 100)", ", constraint copied_v check (v < 100)");
+    tries.push(("kept".into(), "drop check kept_v".into(), base.concat().replace(of_kept, ""), None));
+    tries.push(("kept".into(), "drop check kept_v, modify column v bigint".into(), base.concat().replace(&format!("v int, primary key (id){of_kept}"), "v bigint, primary key (id)"), Some(untried.replace("users", "kept"))));
+    tries.push(("kept".into(), "drop check kept_v, add column n int".into(), base.concat().replace(&format!("primary key (id){of_kept}"), "n int, primary key (id)"), None));
+    tries.push(("copied".into(), "drop check copied_v".into(), base.concat().replace(of_copied, ""), Some(untried.replace("users", "copied"))));
+    let (key, of_child) = (", key child_p (p)", ", key child_p (p), constraint child_f foreign key (p) references posts (id)");
+    tries.push(("child".into(), "drop foreign key child_f, rename index child_p to child_p".into(), base.concat().replace(of_child, key), None));
+    // What the copy makes instantly, or not, the table made again may not, or may.
+    let innodb = |columns: &str| format!("create table counts (id int not null, {columns}, primary key (id), key (v));\n");
+    let counts_as = |now: String| [&base[..2], &[now], &base[3..]].concat().concat();
+    let blocks = |table: &str| format!("blocks reads and writes to {table} while it reads every row");
+    let mut made_again = Vec::new();
+    made_again.push(("users", "row_format=compressed;\nalter table users add column n int", plain("users", "v int, n int").replace("));", ")) row_format=compressed;") + &base[1..].concat(), [blocks("users"), untried.to_string()]));
+    made_again.push(("counts", "engine=innodb;\nalter table counts add column n int, lock=none", counts_as(innodb("v int, n int")), [blocks("counts"), untried.replace("users", "counts")]));
+    made_again.push(("kept", "engine=myisam;\nalter table kept drop check kept_v", base.concat().replace("constraint kept_v check (v < 100)) engine=innodb", "key_) engine=myisam").replace(", key_)", ")"), [blocks("kept"), untried.replace("users", "kept")]));
+    made_again.push(("users", "add column n varchar(9), add fulltext index ft (n);\nalter table users add column m int", plain("users", "v int, n varchar(9), m int, fulltext key ft (n)") + &base[1..].concat(), [blocks("users"), untried.to_string()]));
+    tries.push(("users".into(), "lock tables users write;\nrename table users to people;\nalter table people modify column v bigint;\nunlock tables;".into(), plain("people", "v bigint") + &base[1..].concat(), Some(untried.replace("users", "people"))));
+    made_again.push(("counts", "add column n int;\nalter table counts add column m int", counts_as(keyed("counts").replace("v int,", "v int, n int, m int,")), [blocks("counts"), blocks("counts")]));
+    tries.push(("users".into(), "modify column v bigint;\nalter table users rename to people".into(), plain("people", "v bigint") + &base[1..].concat(), Some(rewrites.into())));
+    // A trigger leaves its table as it was.
+    let trigger = "create trigger users_touch before insert on users for each row set new.v = 1;";
+    tries.push(("users".into(), format!("lock tables users write;\n{trigger}\nalter table users add column n int;\nunlock tables;"), format!("{}{}{trigger}\n", plain("users", "v int, n int"), base[1..].concat()), None));
+    // A column renamed as another, whose own change the copy tells wrongly, and an index of another kind.
+    tries.push(("pairs".into(), "rename column a to x, rename column b to a;\nalter table pairs modify column a bigint, lock=none".into(), base.concat().replace("a int, b bigint", "x int, a bigint"), Some(untried.replace("users", "pairs"))));
+    tries.push(("users".into(), "add column n varchar(9);\ncreate /*!90000 trigger */ fulltext index ft on users (n);\nalter table users add column m int".into(), plain("users", "v int, n varchar(9), m int, fulltext key ft (n)") + &base[1..].concat(), Some(untried.into())));
+    tries.push(("users".into(), "add column n int;\nalter table users add column m int".into(), plain("users", "v int, n int, m int") + &base[1..].concat(), None));
+    tries.push(("kept".into(), "drop check kept_v, add column n int, algorithm=inplace".into(), base.concat().replace(&format!("primary key (id){of_kept}"), "n int, primary key (id)"), Some(untried.replace("users", "kept"))));
+    // Its statements on a partition the grammar doesn't read, beside.
+    for own in ["check partition p0 extended", "analyze partition all"] {
+        tries.push(("parts".into(), own.into(), base.concat(), Some(untried.replace("users", "parts"))));
+    }
+    // A name another table takes.
+    let swapped = base.concat().replace("table users", "table old").replace("table kept (id int not null, v int", "table users (id int not null, v bigint");
+    tries.push(("users".into(), "lock tables users write, kept write;\nalter table users rename to old;\nalter table kept rename to users;\nalter table users modify column v bigint;\nunlock tables;".into(), swapped, Some(untried.into())));
+    let copied_names = base.concat().replace("table counts (id int not null, v int", "table old (id int not null, v int").replace("table kept (id int not null, v int", "table counts (id int not null, v int, n int");
+    tries.push(("counts".into(), "lock tables counts write, kept write;\nalter table counts rename to old, algorithm=copy;\nalter table kept rename to counts, algorithm=copy;\nalter table counts add column n int;\nunlock tables;".into(), copied_names, Some([blocks("counts"), blocks("kept"), untried.replace("users", "counts")].join(" / "))));
+    tries.push(("users".into(), "lock tables calm write, users write;\nalter table calm rename to still;\nalter table users modify column v bigint;\nunlock tables;".into(), base.concat().replace("table calm", "table still").replace("table users (id int not null, v int", "table users (id int not null, v bigint"), Some(rewrites.into())));
+    // Keys switched beside another change, and a check dropped before one the copy's check decides.
+    tries.push(("child".into(), "drop foreign key child_f, enable keys".into(), base.concat().replace(of_child, key), Some(untried.replace("users", "child"))));
+    tries.push(("kept".into(), "drop check kept_v, disable keys".into(), base.concat().replace(of_kept, ""), Some(untried.replace("users", "kept"))));
+    tries.push(("kept".into(), "drop check kept_v;\nalter table kept modify column v bigint, lock=shared".into(), base.concat().replace(&format!("v int, primary key (id){of_kept}"), "v bigint, primary key (id)"), Some(untried.replace("users", "kept"))));
+    tries.push(("counts".into(), "add column n int, lock=shared".into(), counts_as(keyed("counts").replace("v int,", "v int, n int,")), Some(blocks("counts"))));
+    // An executable comment's name.
+    tries.push(("users".into(), "lock tables users write, posts write;\nalter table /*!90000 posts */ users modify column v bigint;\nunlock tables;".into(), plain("users", "v bigint") + &base[1..].concat(), Some(rewrites.into())));
+    tries.push(("calm".into(), "lock tables calm write, counts write;\nalter table /*!90000 counts */ calm enable keys;\nunlock tables;".into(), base.concat(), None));
+    // A partition's own statement, which an empty copy says nothing of.
+    for own in ["check partition p0", "optimize partition p0", "analyze partition p0"] {
+        tries.push(("parts".into(), own.into(), base.concat(), Some(untried.replace("users", "parts"))));
+    }
+    tries.push(("child".into(), "drop foreign key child_f, add column n int".into(), base.concat().replace(of_child, ", n int, key child_p (p)").replace("p int, primary key (id), n int", "p int, n int, primary key (id)"), Some(untried.replace("users", "child"))));
+    // One whose grammar isn't read.
+    let parts = "reorganize partition p0 into (partition p1 values less than (5), partition p0 values less than (10))";
+    let split = base.concat().replace("(partition p0 values less than (10))", "(partition p1 values less than (5), partition p0 values less than (10))");
+    tries.push(("parts".into(), parts.into(), split.clone(), Some("reorganizes parts's partitions p0, copying their rows while it blocks reads and writes to it".into())));
+    tries.push(("parts".into(), format!("algorithm=inplace, {parts}"), split, Some(untried.replace("users", "parts"))));
+    tries.push(("counts".into(), "comment 'a partition by b', enable keys".into(), counts_as(keyed("counts").replace("engine=myisam", "engine=myisam comment='a partition by b'")), Some(blocks("counts"))));
+    tries.push(("counts".into(), "add column n int, enable keys".into(), base.concat().replace("counts (id int not null, v int,", "counts (id int not null, v int, n int,"), Some("blocks reads and writes to counts while it reads every row".into())));
+    tries.push(("counts".into(), "rename to tallies, enable keys".into(), base.concat().replace("table counts", "table tallies"), Some("blocks reads and writes to counts while it reads every row".into())));
+    tries.extend(made_again.into_iter().map(|(table, change, schema, says)| (table.to_string(), change.to_string(), schema, Some(says.join(" / ")))));
+    let mut wrong = Vec::new();
+    for (table, change, schema, says) in tries {
+        // The next file is a change of its own, which is warned of whatever came before it.
+        p.schema(&schema.replace(&base[1], &plain("posts", "v bigint")));
+        p.file("20991231000000_locked.sql", &if change.starts_with("lock tables") { change.clone() } else { format!("lock tables {table} write;\nalter table {table} {change};\nunlock tables;") });
+        p.file("20991231000001_next.sql", "alter table posts modify column v bigint;");
+        p.relock();
+        p.output();
+        let code = p.dry_run().await;
+        let said = p.output();
+        let locked: Vec<&str> = said.split("_locked.sql\n").nth(1).and_then(|s| s.split("20991231000001").next()).unwrap_or_default().lines().filter_map(|l| l.trim().strip_prefix("! It ")).collect();
+        let next = said.contains("_next.sql\n      ! It rewrites posts, copying every row while it blocks writes to it");
+        if code != 0 || !next || locked != says.iter().flat_map(|s| s.split(" / ")).collect::<Vec<_>>() {
+            wrong.push(format!("{table} {change}: exit {code}, {locked:?} where {says:?}, and the next file {next}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // A table a pending migration makes has no rows, in the dry run and in what `new` writes.
+    p.schema(&format!("{}{}", base.concat(), plain("fresh", "v bigint")));
+    p.file("20991231000000_locked.sql", &plain("fresh", "v int"));
+    p.file("20991231000001_next.sql", "alter table fresh modify column v bigint;");
+    p.relock();
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    let said = p.output();
+    assert!(said.contains("_next.sql") && !said.contains("! It "), "{said}");
+    for f in ["20991231000000_locked.sql", "20991231000001_next.sql"] {
+        std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
+    }
+    p.relock();
+    let pair = |a: &str, b: &str| plain(a, &format!("{b}_id int, constraint {a}_{b} foreign key ({b}_id) references {b} (id)"));
+    p.schema(&format!("set foreign_key_checks = 0;\n{}{}{}set foreign_key_checks = 1;\n", base.concat(), pair("hen", "egg"), pair("egg", "hen")));
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "pair", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    let base = [base.concat(), format!("set foreign_key_checks = 0;\n{}{}set foreign_key_checks = 1;\n", pair("hen", "egg"), pair("egg", "hen"))];
+    // What `new` writes under the lock to make a trigger again says so too, and isn't refused for it.
+    let touches = |v: u8, hidden: &str| format!("{}create table hides (id int not null, v int, hid {hidden} not null invisible, primary key (id));\ncreate trigger hides_touch before update on hides for each row set new.v = {v};\n", base.concat());
+    p.schema(&touches(1, "int"));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "hides", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.schema(&touches(2, "bigint"));
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "widen", &Default::default(), log).await).await, 1, "{}", p.peek());
+    assert!(p.output().contains("✗ This migration rewrites hides, copying every row while it blocks reads and writes to it"));
+    p.schema(&touches(1, "int"));
+    let base = [touches(1, "int")];
+    let touch = |v: u8| format!("create trigger copied_touch before update on copied for each row set new.v = {v};\n");
+    p.file("20991231000000_touch.sql", &touch(1));
+    p.schema(&format!("{}{}", base.concat(), touch(1)));
+    p.relock();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.schema(&format!("{}{}", base.concat().replace(of_copied, ""), touch(2)));
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "uncheck", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert!(p.output().contains(&format!("! It {}", untried.replace("users", "copied"))));
+}
+
 mod adversarial {
     use super::*;
 

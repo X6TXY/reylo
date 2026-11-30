@@ -5381,14 +5381,15 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         let watched = crate::locks::run_watched(shadows.db(lane), m).await;
         let watched = match watched {
             Ok(found) => shadows.after(lane, pg_cron, Ok(())).await?.map(|()| found),
-            Err(e) => shadows.after(lane, pg_cron, Err(e)).await?.map(|()| Vec::new()),
+            Err(e) => shadows.after(lane, pg_cron, Err(e)).await?.map(|()| Default::default()),
         };
-        let hazards = match watched {
+        let watched = match watched {
             Ok(found) => found,
             // The check already tried each pending migration: one that fails here says nothing more.
             Err(_) => break,
         };
-        out.extend(hazards.into_iter().filter(|h| !made.contains(&h.table.to_lowercase())).map(|h| (m.name.clone(), Finding::said(h.what))));
+        let watched = watched.without(&made);
+        out.extend(watched.hazards.into_iter().chain(watched.unknown).map(|h| (m.name.clone(), Finding::said(h.what))));
         let after = crate::diff::read(shadows.db(lane)).await.ok();
         if let (Some(from), Some(to), Some(alterer), Some(here)) = (&before, &after, &alterer, &here) {
             let (lost, narrowed) = losses(from, to, alterer.as_ref(), &m.sql, d);
@@ -9587,25 +9588,28 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 None => vec![plan.runnable().map(|s| format!("{};", s.trim_end())).collect::<Vec<_>>().join("\n")],
             }
         };
-        let run_pieces = async |db: &mut Db, sqls: Vec<String>| -> Result<(Option<String>, Vec<crate::locks::Hazard>), Error> {
-            let mut hazards = Vec::new();
+        let run_pieces = async |db: &mut Db, sqls: Vec<String>| -> Result<(Option<String>, crate::locks::Watched), Error> {
+            let mut watched = crate::locks::Watched::default();
             for sql in sqls {
                 let file = Migration { name: "plan".into(), time: String::new(), path: PathBuf::new(), sql };
                 match crate::locks::run_watched(db, &file).await {
-                    Ok(found) => hazards.extend(found),
-                    Err(e) => return Ok((Some(e.message), hazards)),
+                    Ok(found) => {
+                        watched.hazards.extend(found.hazards);
+                        watched.unknown.extend(found.unknown);
+                    }
+                    Err(e) => return Ok((Some(e.message), watched)),
                 }
             }
-            Ok((None, hazards))
+            Ok((None, watched))
         };
         let planned = plan.runnable().cloned().collect::<Vec<_>>().join(";\n");
         let pg_cron = shadows.before(c, &planned).await?;
-        let (mut failed, mut hazards) = run_pieces(shadows.db(c), pieces(&split, &plan)).await?;
+        let (mut failed, mut watched) = run_pieces(shadows.db(c), pieces(&split, &plan)).await?;
         failed = shadows.after(c, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
         // On MySQL each statement is a file of its own: a table an earlier one made has no rows.
         if d == Dialect::Mysql {
             let made = crate::locks::mysql_tables_made(plan.runnable().map(String::as_str));
-            hazards.retain(|h| !made.contains(&h.table.to_lowercase()));
+            watched = watched.without(&made);
         }
         let wanted = match shadows.lines(a).await? {
             Ok(lines) => lines,
@@ -9635,7 +9639,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                     run(shadows.db(c2), &file).await?;
                 }
                 let pg_cron = shadows.before(c2, &planned).await?;
-                (failed, hazards) = run_pieces(shadows.db(c2), pieces(&shape, &plan)).await?;
+                (failed, watched) = run_pieces(shadows.db(c2), pieces(&shape, &plan)).await?;
                 failed = shadows.after(c2, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
                 reached = catalog(shadows.db(c2)).await?;
                 let note = match (&shape, commits) {
@@ -9651,10 +9655,10 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 }
             }
         }
-        if !hazards.is_empty() && !choices.blocking && failed.is_none() && reached == wanted {
-            return Ok(Err(vec![lock_problem(&hazards, &asked, choices)]));
+        if !watched.hazards.is_empty() && !choices.blocking && failed.is_none() && reached == wanted {
+            return Ok(Err(vec![lock_problem(&watched.hazards, &asked, choices)]));
         }
-        for h in &hazards {
+        for h in watched.hazards.iter().chain(&watched.unknown) {
             notes.push(format!("  {} It {}", paint("yellow", "!"), h.what));
         }
         let split_files = split.as_ref().map(|files| files.len());
