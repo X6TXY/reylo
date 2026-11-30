@@ -5642,6 +5642,8 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
         // One the grammar doesn't read is tried as its text.
         ("add column n int invisible", plain("users", "v int, n int invisible"), None),
         ("modify column v bigint invisible", plain("users", "v bigint invisible"), Some(rewrites)),
+        ("add column n int invisible, algorithm=copy", plain("users", "v int, n int invisible"), Some(reads)),
+        ("add column n int invisible, algorithm=copy, algorithm=default", plain("users", "v int, n int invisible"), Some(untried)),
         ("add column n int invisible, lock=shared", plain("users", "v int, n int invisible"), Some(untried)),
         ("comment 'x', lock=exclusive", plain("users", "v int").replace("));", ")) comment='x';"), Some(untried)),
         ("add column n int, lock=default", plain("users", "v int, n int"), None),
@@ -5742,6 +5744,18 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     let said = p.output();
     assert!(said.contains("_next.sql") && !said.contains("! It "), "{said}");
+    // A name it makes that a table with rows then takes is that table's.
+    let taken = plain("people", "v int");
+    p.schema(&format!("{}{}", plain("people", "v bigint"), base[1..].concat()));
+    for (change, says) in [("alter table users rename to people;\nalter table people modify column v bigint", untried.replace("users", "people")), ("rename table users to people;\nalter table people modify column v bigint", untried.replace("users", "people"))] {
+        p.file("20991231000000_locked.sql", &taken);
+        p.file("20991231000001_next.sql", &format!("lock tables users write, people write;\ndrop table people;\n{change};\nunlock tables;"));
+        p.relock();
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        let said = p.output();
+        assert!(said.contains(&format!("! It {says}")), "{change}: {said}");
+    }
     for f in ["20991231000000_locked.sql", "20991231000001_next.sql"] {
         std::fs::remove_file(p.dir.join("migrations").join(f)).unwrap();
     }

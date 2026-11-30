@@ -5350,7 +5350,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     shadows.taint(lane);
     let d = shadows.db(lane).dialect();
     // On MySQL, where a change is a migration per statement, a table a pending one made has no rows.
-    let made = if d == Dialect::Mysql { crate::locks::mysql_tables_made(pending.iter().map(|m| m.sql.as_str())) } else { Default::default() };
+    let mut made = BTreeSet::new();
     let alterer = crate::diff::alterer(shadows.db(lane)).await.ok();
     let mut before = crate::diff::read(shadows.db(lane)).await.ok();
     // The schema the target has, the one its migrations left: what is not in it has no rows there.
@@ -5388,6 +5388,9 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             // The check already tried each pending migration: one that fails here says nothing more.
             Err(_) => break,
         };
+        if d == Dialect::Mysql {
+            crate::locks::mysql_make_tables(&m.sql, &mut made);
+        }
         let watched = watched.without(&made);
         out.extend(watched.hazards.into_iter().chain(watched.unknown).map(|h| (m.name.clone(), Finding::said(h.what))));
         let after = crate::diff::read(shadows.db(lane)).await.ok();

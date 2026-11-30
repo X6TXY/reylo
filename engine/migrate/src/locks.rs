@@ -1041,6 +1041,8 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             // A trigger leaves its table as it is.
             let trigger = matches!(s.tokens[0].upper().as_str(), "CREATE" | "DROP") && s.tokens.iter().take(8).any(|t| t.upper() == "TRIGGER") && crate::sql::gates(&s.text, Dialect::Mysql).is_empty();
             any_changed |= !crate::sql::locks_tables(s) && !crate::sql::unlocks_tables(s) && !trigger;
+            // A table renamed gives its name to what was another.
+            any_renamed |= matches!(words_of(&s.tokens).get(..2), Some([first, _]) if first == "RENAME");
             continue;
         }
         let is_itself = |key: &String| !any_renamed && !renamed.contains(key);
@@ -1080,9 +1082,10 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
                 Err(_) => t.own.is_none().then_some(true),
             },
             // One the grammar doesn't read is tried as its text.
-            None => match text_try(&s.text, &copy, options) {
+            None => match read_text(&s.text, &copy, options) {
                 None => None,
-                Some((tried, own)) => match db.exec(&copy_of(&copy, &table)).await {
+                Some(Text::Copy) => copies.then_some(true),
+                Some(Text::Try(tried, own)) => match db.exec(&copy_of(&copy, &table)).await {
                     Ok(()) => {
                         let answer = match db.script(&tried).await {
                             Ok(()) => (!own).then_some(false),
@@ -1225,6 +1228,11 @@ enum Rest {
 /// another table's.
 const PARTITION_ADMIN: &[&str] = &["EXCHANGE", "CHECK", "OPTIMIZE", "REPAIR", "ANALYZE", "IMPORT"];
 
+/// Tokens as words, uppercase, and each symbol, name and string as it is written.
+fn words_of(tokens: &[crate::sql::Token]) -> Vec<String> {
+    tokens.iter().map(|t| if t.kind == crate::sql::TokenKind::Word { t.upper() } else { t.text.clone() }).collect()
+}
+
 /// Whether words hold a table's new name (`rename to u`), not a column's or an index's.
 fn renames_table(words: &[String]) -> bool {
     words.iter().enumerate().any(|(k, w)| w == "RENAME" && !matches!(words.get(k + 1).map(String::as_str), Some("COLUMN" | "INDEX" | "KEY")))
@@ -1252,7 +1260,7 @@ fn read_alter(statement: &str, copy: &str, options: syntax::mysql::Options, inno
     };
     let table = name.and_then(name_of);
     if !tree.errors.is_empty() {
-        let words: Vec<String> = crate::sql::tokenize(statement, Dialect::Mysql).iter().map(crate::sql::Token::upper).collect();
+        let words = words_of(&crate::sql::tokenize(statement, Dialect::Mysql));
         // A name the server's version may not read is the tree's, and else the text's.
         let table = table.filter(|_| !crate::sql::gates(statement, Dialect::Mysql).is_empty());
         return Read { table, text: statement.to_string(), renames: renames_table(&words).then_some(None), unchecks: true, neutral: false, asks: None };
@@ -1310,21 +1318,38 @@ fn read_alter(statement: &str, copy: &str, options: syntax::mysql::Options, inno
     read(Asks::Try(Try { instant: with("instant", &clauses), in_place, own: own.then(|| with("inplace", &clauses)), rest }), adds || reads_none)
 }
 
-/// An `alter table` the grammar doesn't read, with `algorithm=instant` first, on `copy`, and whether it
-/// may name its own algorithm or lock; None where its words ask more than a change of the table's own
-/// definition, or may not be the server's (an executable comment's, or a string's or a name's end under
-/// the session's `sql_mode`), and for a table named in double quotes.
-fn text_try(statement: &str, copy: &str, options: syntax::mysql::Options) -> Option<(String, bool)> {
+/// How an `alter table` the grammar doesn't read is tried, by its words alone.
+#[derive(Debug, PartialEq, Eq)]
+enum Text {
+    /// It isn't: the last algorithm it names is `copy`.
+    Copy,
+    /// With `algorithm=instant` first, and whether it may name its own algorithm or lock.
+    Try(String, bool),
+}
+
+/// What an `alter table` the grammar doesn't read asks, tried on `copy`; None where its words ask more
+/// than a change of the table's own definition, or may not be the server's (an executable comment's, or
+/// a string's or a name's end under the session's `sql_mode`), and for a table named in double quotes
+/// that it doesn't copy.
+fn read_text(statement: &str, copy: &str, options: syntax::mysql::Options) -> Option<Text> {
     let tokens = crate::sql::tokenize(statement, Dialect::Mysql);
-    let words: Vec<String> = tokens.iter().map(crate::sql::Token::upper).collect();
+    let words = words_of(&tokens);
     let other = words.windows(2).any(|w| PARTITION_ADMIN.contains(&w[0].as_str()) && w[1] == "PARTITION");
     let misread = !crate::sql::gates(statement, Dialect::Mysql).is_empty() || statement.contains('\\') && (!options.backslash_escapes || options.ansi_quotes && statement.contains('"'));
+    if other || misread {
+        return None;
+    }
+    let clause = |k: usize| words[k] == "ALGORITHM" && (k == 3 || words[k - 1] == ",");
+    let named = (3..words.len()).rev().find(|&k| clause(k)).and_then(|k| words.get(if words.get(k + 1).is_some_and(|w| w == "=") { k + 2 } else { k + 1 }));
+    if named.is_some_and(|algorithm| algorithm == "COPY") && !words.iter().any(|w| w == "PARTITION" || w == "TABLESPACE") {
+        return Some(Text::Copy);
+    }
     let name = tokens.get(2).filter(|name| !name.text.starts_with('"'))?;
-    if other || misread || renames_table(&words) {
+    if renames_table(&words) {
         return None;
     }
     let (_, tried) = with_option(statement, "algorithm=instant")?;
-    Some((format!("{}{copy}{}", &tried[..name.start], &tried[name.end..]), words.iter().any(|w| w == "ALGORITHM" || w == "LOCK")))
+    Some(Text::Try(format!("{}{copy}{}", &tried[..name.start], &tried[name.end..]), words.iter().any(|w| w == "ALGORITHM" || w == "LOCK")))
 }
 
 /// How the session reads a statement: its `sql_mode`, and the server's version, which says what of an
@@ -1394,22 +1419,39 @@ fn named_lock(statement: &str) -> Option<(String, usize, usize)> {
 /// rows.
 pub(crate) fn mysql_tables_made<'a>(sqls: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
     let mut made = BTreeSet::new();
-    for sql in sqls {
-        for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
-            let t = &statement.tokens;
-            let words: Vec<String> = t.iter().take(5).map(crate::sql::Token::upper).collect();
+    sqls.into_iter().for_each(|sql| mysql_make_tables(sql, &mut made));
+    made
+}
+
+/// `made` as the statements of `sql` leave it: with each table one makes, and without a name one gives to
+/// a table there before, which may have rows.
+pub(crate) fn mysql_make_tables(sql: &str, made: &mut BTreeSet<String>) {
+    for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
+        let t = &statement.tokens;
+        let words = words_of(t);
+        match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             // One `if not exists` may find a table with rows, and make nothing.
-            let at = match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-                ["CREATE", "TABLE", "IF", ..] => continue,
-                ["CREATE", "TABLE", ..] => 2,
-                _ => continue,
-            };
-            if let Some(name) = t.get(at) {
-                made.insert(unquoted(name).to_lowercase());
+            ["CREATE", "TABLE", "IF", ..] => {}
+            ["CREATE", "TABLE", _, ..] => {
+                made.insert(unquoted(&t[2]).to_lowercase());
             }
+            ["ALTER" | "RENAME", "TABLE" | "TABLES", ..] => {
+                // A new name follows `to`, `as`, `=` or `rename` alone.
+                let follows = |k: usize| match words[k].as_str() {
+                    "TO" => words[0] == "RENAME" || words[k - 1] == "RENAME",
+                    "RENAME" => k > 1 && renames_table(&words[k..(k + 2).min(words.len())]) && !matches!(words.get(k + 1).map(String::as_str), Some("TO" | "AS" | "=")),
+                    "AS" | "=" => words[k - 1] == "RENAME",
+                    _ => false,
+                };
+                for k in (2..t.len()).filter(|&k| follows(k)) {
+                    if let Some(name) = t.get(k + 1) {
+                        made.remove(&unquoted(name).to_lowercase());
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    made
 }
 
 /// A MySQL name token as MySQL reads it: a quoted one without its quotes, a doubled quote in it read
@@ -2107,7 +2149,14 @@ mod tests {
         }
         assert_eq!(after("alter table t add c int invisible, rename u").0, Some(None));
         // One the grammar doesn't read.
-        let texts = |s: &str| text_try(s, "probe", options);
+        let texts = |s: &str| match read_text(s, "probe", options) {
+            Some(Text::Try(tried, own)) => Some((tried, own)),
+            _ => None,
+        };
+        for (sql, copies) in [("add c int invisible, algorithm=copy", true), ("algorithm copy, add c int invisible, rename u", true), ("algorithm=inplace, add c int invisible, ALGORITHM = COPY", true), ("algorithm=copy, add c int invisible, algorithm=default", false), ("add c int invisible comment ', algorithm=copy'", false), ("modify column algorithm int invisible", false), ("algorithm=copy, truncate partition p, no such clause", false), ("algorithm=copy, discard tablespace, no such clause", false), ("add c int invisible /*!90000 , algorithm=copy */", false)] {
+            assert_eq!(read_text(&format!("alter table t {sql}"), "probe", options) == Some(Text::Copy), copies, "{sql}");
+        }
+        assert_eq!(read_text("alter table \"t\" add c int invisible, algorithm=copy", "probe", options), Some(Text::Copy));
         assert_eq!(texts("alter table `t` modify column h int not null invisible"), Some(("alter table probe algorithm=instant, modify column h int not null invisible".into(), false)));
         assert_eq!(texts("alter table t rename column a to b, add c int invisible, lock=none"), Some(("alter table probe algorithm=instant, rename column a to b, add c int invisible, lock=none".into(), true)));
         assert_eq!(texts("alter table t modify column exchange int invisible comment 'a\\'b'"), Some(("alter table probe algorithm=instant, modify column exchange int invisible comment 'a\\'b'".into(), false)));
@@ -2116,7 +2165,7 @@ mod tests {
         }
         let (bare, quotes) = (syntax::mysql::Options { backslash_escapes: false, ..options }, syntax::mysql::Options { ansi_quotes: true, ..options });
         for (sql, options, tried) in [("comment 'a\\b'", bare, false), ("comment 'a'", bare, true), ("comment 'a\\b'", quotes, true), ("comment 'a\\b\"'", quotes, false), ("comment '\"'", quotes, true), ("comment 'a\\b\"'", options, true)] {
-            assert_eq!(text_try(&format!("alter table t add c int invisible {sql}"), "probe", options).is_some(), tried, "{sql}");
+            assert_eq!(read_text(&format!("alter table t add c int invisible {sql}"), "probe", options).is_some(), tried, "{sql}");
         }
         assert_eq!(mysql_hazard("alter table m reorganize partition p1, pmax into (partition p2 values less than (3), partition pmax values less than maxvalue)", "m", false), "reorganizes m's partitions p1, pmax, copying their rows while it blocks writes to it");
         assert_eq!(mysql_hazard("alter table m partition by hash (id) partitions 4", "m", false), "partitions m anew, copying every row while it blocks writes to it");
@@ -2190,6 +2239,13 @@ mod tests {
         db.exec("create table free (id int)").await.unwrap();
         db.exec(&format!("drop database {name}")).await.unwrap();
         assert!(mysql_tables_made(["create table \"t\"\"t\" (id int)"]).contains("t\"t"));
+        for rename in ["alter table a rename to b", "alter table a rename `b`", "alter table a add c int, rename as b, add d int", "alter table a rename = b", "rename table x to y, a to b", "rename tables a to b"] {
+            assert!(mysql_tables_made(["create table b (id int)", rename]).is_empty(), "{rename}");
+            assert!(mysql_tables_made([rename, "create table b (id int)"]).contains("b"), "{rename}");
+        }
+        for not in ["alter table a rename column c to b", "alter table a rename index c to b", "alter table a rename key c to b", "alter table a comment 'rename to b'", "alter table b add c int"] {
+            assert!(mysql_tables_made(["create table b (id int)", not]).contains("b"), "{not}");
+        }
     }
 
     #[test]
