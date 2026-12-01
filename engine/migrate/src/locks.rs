@@ -1108,7 +1108,8 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         let answer = answer.filter(|blocks| *blocks || steady || read.asks == Some(Asks::Nothing));
         if let Some(name) = read.renames {
             renamed.insert(key.clone());
-            any_renamed |= name.is_none();
+            // A name past ASCII is matched by the server's own rules for its case, which aren't these.
+            any_renamed |= !name.as_ref().is_some_and(|name| name.is_ascii()) || !key.is_ascii();
             renamed.extend(name.map(|name| name.to_lowercase()));
         }
         if read.unchecks {
@@ -1235,7 +1236,7 @@ enum Rest {
 const PARTITION_ADMIN: &[&str] = &["EXCHANGE", "CHECK", "OPTIMIZE", "REPAIR", "ANALYZE", "IMPORT"];
 
 /// The names a MySQL `rename table a to b, c to d` gives and takes, in lowercase; None where one is
-/// qualified, or it doesn't read so.
+/// qualified or past ASCII, whose case the server matches by its own rules, or it doesn't read so.
 fn renamed_pairs(tokens: &[crate::sql::Token]) -> Option<Vec<String>> {
     let words = words_of(tokens);
     let at = match words.get(..2)? {
@@ -1245,7 +1246,7 @@ fn renamed_pairs(tokens: &[crate::sql::Token]) -> Option<Vec<String>> {
     let mut names = Vec::new();
     for pair in tokens[at..].split(|t| t.text == ",") {
         match pair {
-            [from, to, into] if to.upper() == "TO" && from.text != "." && into.text != "." => names.extend([unquoted(from).to_lowercase(), unquoted(into).to_lowercase()]),
+            [from, to, into] if to.upper() == "TO" && from.text != "." && into.text != "." && from.text.is_ascii() && into.text.is_ascii() => names.extend([unquoted(from).to_lowercase(), unquoted(into).to_lowercase()]),
             _ => return None,
         }
     }
@@ -2266,7 +2267,7 @@ mod tests {
         let pairs = |s: &str| renamed_pairs(&crate::sql::tokenize(s, Dialect::Mysql));
         assert_eq!(pairs("rename table a to `B`, c to d"), Some(vec!["a".into(), "b".into(), "c".into(), "d".into()]));
         assert_eq!(pairs("RENAME TABLES a TO b"), Some(vec!["a".into(), "b".into()]));
-        for unread in ["rename table app.a to b", "rename table a to app.b", "rename table a", "rename user a to b", "rename table a to b c"] {
+        for unread in ["rename table app.a to b", "rename table a to app.b", "rename table a", "rename user a to b", "rename table a to b c", "rename table `ΟΣ` to b", "rename table a to Ä"] {
             assert_eq!(pairs(unread), None, "{unread}");
         }
         for rename in ["alter table a rename to b", "alter table a rename `b`", "alter table a add c int, rename as b, add d int", "alter table a rename = b", "rename table x to y, a to b", "rename tables a to b"] {
