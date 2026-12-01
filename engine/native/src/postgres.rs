@@ -504,6 +504,8 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<Started, Value> {
         }
         answer
     };
+    #[cfg(not(target_family = "wasm"))]
+    dsql_login(&mut config).await.map_err(|message| note(json!({ "status": "error", "message": message })))?;
     let identity = client_cert.as_ref().map(|(cert, key, password)| tls::Identity { cert, key, password: *password });
     let timeout = config.get_connect_timeout().copied().unwrap_or(CONNECT_TIMEOUT) + Duration::from_secs(1);
     let each = bridge.is_none().then(|| config.clone());
@@ -561,6 +563,26 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<Started, Value> {
         Ok(result) => result,
     };
     outcome.map_err(note)
+}
+
+/// The login of an Aurora DSQL endpoint, whose password is an IAM token: a URL that names one and
+/// carries no password gets a token signed now, for `admin` where it names no user. It is signed
+/// again for each connection, since a connection lives for an hour at most and a token for minutes.
+/// A password the URL carries is a token someone generated, and is kept.
+#[cfg(not(target_family = "wasm"))]
+async fn dsql_login(config: &mut Config) -> Result<(), String> {
+    if config.get_password().is_some() {
+        return Ok(());
+    }
+    let Some((host, region)) = dsql_region(config) else { return Ok(()) };
+    if config.get_user().is_none_or(str::is_empty) {
+        config.user(crate::dsql::ADMIN);
+    }
+    let user = config.get_user().unwrap_or(crate::dsql::ADMIN).to_string();
+    // Reading the credentials may run the AWS CLI, which can take a moment.
+    let token = tokio::task::spawn_blocking(move || crate::dsql::token_now(&host, &region, &user, &|key| std::env::var(key).ok())).await.map_err(|e| format!("the DSQL login did not finish: {e}"))??;
+    config.password(token);
+    Ok(())
 }
 
 /// What each address of the URL's hosts answers on its own, once a connection to all of them failed.
@@ -724,6 +746,38 @@ fn authority(base: &str) -> (String, Vec<String>, Option<String>) {
     (base, hosts, ports)
 }
 
+/// The endpoint and region of the Aurora DSQL cluster a connection goes to, where its first host is
+/// one (`<id>.dsql.<region>.on.aws`): the URL's, or a query's `host`. Its TLS default, its login and
+/// what Reylo Migrate does on it are all decided by this, so that none can name a host the others
+/// do not.
+fn dsql_region(config: &Config) -> Option<(String, String)> {
+    #[cfg(target_family = "wasm")]
+    return None;
+    #[cfg(not(target_family = "wasm"))]
+    match config.get_hosts().first() {
+        // A host name's case is no part of it, as DNS reads it.
+        Some(tokio_postgres::config::Host::Tcp(host)) => {
+            let host = host.to_ascii_lowercase();
+            crate::dsql::region(&host).map(String::from).map(|region| (host, region))
+        }
+        _ => None,
+    }
+}
+
+/// The endpoint, region and role of the Aurora DSQL cluster a libpq URL connects to, read as a
+/// connection reads it (a query's `host` included, `admin` where it names no role);
+/// none for any other server, or a URL that cannot be read.
+pub fn dsql_endpoint_of(url: &str) -> Option<(String, String, String)> {
+    let parsed = parse(url, &|key| std::env::var(key).ok()).ok()?;
+    let (host, region) = dsql_region(&parsed.config)?;
+    Some((host, region, parsed.config.get_user().unwrap_or("admin").to_string()))
+}
+
+/// The region of the Aurora DSQL cluster a libpq URL connects to ([`dsql_endpoint_of`]).
+pub fn dsql_region_of(url: &str) -> Option<String> {
+    dsql_endpoint_of(url).map(|(_, region, _)| region)
+}
+
 /// A libpq URL as tokio-postgres's configuration. The URL alone names the connection: a host it
 /// leaves out is `localhost`, where postgres.js connects too, and a user the system's (`USER`, from
 /// `env`), as libpq takes one. libpq's own variables (`PGHOST`, `PGDATABASE`, `PGPASSWORD`, …) are
@@ -795,6 +849,7 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     unread_where("PGSSLCERT", cert.is_none());
     unread_where("PGSSLKEY", key_file.is_none());
     let mode = mode.or(flag);
+    let mode_given = mode.is_some();
     let identity = match (cert, key_file) {
         (Some(cert), Some(key)) => Some((cert, key, password)),
         (None, None) => None,
@@ -825,6 +880,22 @@ fn parse(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, Stri
     let local = config.get_hosts().is_empty() && config.get_hostaddrs().is_empty();
     if local {
         config.host("localhost");
+    }
+    // An Aurora DSQL endpoint, as the hosts the connection goes to name it (the URL's or a query's
+    // `host`), the one place it is decided: it takes TLS only, with a certificate of Amazon's public
+    // roots, so the default is to check it, and a login token never goes over a connection that was
+    // not; and its one built-in role is `admin`, which no system user is named after.
+    let dsql = dsql_region(&config).is_some();
+    // Its login token is signed for its one endpoint, and a connection that fell back to another host
+    // would be no DSQL's, though read as one: an endpoint is the URL's only host.
+    #[cfg(not(target_family = "wasm"))]
+    if config.get_hosts().len() > 1 && config.get_hosts().iter().any(|h| matches!(h, tokio_postgres::config::Host::Tcp(name) if crate::dsql::region(&name.to_ascii_lowercase()).is_some())) {
+        return Err("the URL names an Aurora DSQL endpoint beside other hosts: a DSQL cluster is reached at its one endpoint, so name it alone".to_string());
+    }
+    let (ssl, check) = if dsql && !mode_given && file.is_none() && !system { (SslMode::Require, Check::Full) } else { (ssl, check) };
+    #[cfg(not(target_family = "wasm"))]
+    if dsql && config.get_user().is_none_or(str::is_empty) {
+        config.user(crate::dsql::ADMIN);
     }
     // An empty user is none, as libpq reads `postgres://:secret@h/d`: the system's, as libpq takes one.
     if config.get_user().is_none_or(str::is_empty) {
@@ -910,6 +981,12 @@ fn failure(e: &tokio_postgres::Error) -> Value {
     match e.as_db_error() {
         Some(d) => {
             let code = d.code().code();
+            // Aurora DSQL refuses a login token as a connection failure (08006): one it would not
+            // take for the role, or one signed by an identity that may not connect as it.
+            let dsql_refused = code == "08006" && d.message() == "unable to accept connection, access denied";
+            if dsql_refused {
+                return json!({ "status": "refused", "code": code, "message": "Aurora DSQL refused the login token: the AWS identity it was signed with may not connect as this role (dsql:DbConnectAdmin for admin, dsql:DbConnect and an `aws iam grant` for another), or the token expired" });
+            }
             let status = if code.starts_with("28") {
                 "refused"
             } else if code.starts_with("08") || matches!(d.parsed_severity(), Some(tokio_postgres::error::Severity::Fatal | tokio_postgres::error::Severity::Panic)) {
@@ -1154,6 +1231,28 @@ mod tests {
         assert_eq!(parse("postgres://h/d?ssl=true", &env).unwrap().config.get_ssl_mode(), SslMode::Require);
         assert_eq!(parse("postgres://h/d", &env).unwrap().config.get_ssl_mode(), SslMode::Prefer);
         assert!(parse("postgres://h/d?ssl=sometimes", &no_env).is_err_and(|e| e.contains("sslmode=verify-full")));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn an_aurora_dsql_endpoint_is_known_by_the_host_the_connection_goes_to() {
+        let read = |url: &str, env: &dyn Fn(&str) -> Option<String>| parse(url, env).map(|p| (p.config.get_ssl_mode(), p.check, p.config.get_user().map(String::from), dsql_region(&p.config).map(|(_, r)| r))).unwrap();
+        let dsql = (SslMode::Require, Check::Full, Some("admin".to_string()), Some("us-east-1".to_string()));
+        // The URL's host and a query's `host`: each is checked over TLS and signed for as admin.
+        assert_eq!(read("postgres://abc123.dsql.us-east-1.on.aws/postgres", &no_env), dsql);
+        assert_eq!(read("postgres://ABC123.DSQL.US-EAST-1.ON.AWS/postgres", &no_env), dsql);
+        // An endpoint is named alone, or the connection could fall back to a host that is no DSQL's.
+        assert!(parse("postgres://abc123.dsql.us-east-1.on.aws,db.example.com/postgres", &no_env).is_err_and(|e| e.contains("Aurora DSQL endpoint beside other hosts")));
+        assert!(parse("postgres:///postgres?host=db.example.com,abc123.dsql.us-east-1.on.aws", &no_env).is_err());
+        assert_eq!(read("postgres:///postgres?host=abc123.dsql.us-east-1.on.aws", &no_env), dsql);
+        // libpq's variables name no host, a DSQL one neither.
+        assert_eq!(read("postgres:///postgres", &|key| (key == "PGHOST").then(|| "abc123.dsql.us-east-1.on.aws".to_string())).3, None);
+        // A query's `host` replaces the URL's, so the host the connection goes to decides, either way.
+        assert_eq!(read("postgres://db.example.com/postgres?host=abc123.dsql.us-east-1.on.aws", &no_env), dsql);
+        assert_eq!(read("postgres://abc123.dsql.us-east-1.on.aws/postgres?host=db.example.com", &no_env).3, None);
+        // A mode the URL states is kept, and any other server is no DSQL endpoint.
+        assert_eq!(read("postgres://abc123.dsql.us-east-1.on.aws/postgres?sslmode=require", &no_env).1, Check::Nothing);
+        assert_eq!(read("postgres://u@db.example.com/postgres", &no_env), (SslMode::Prefer, Check::Nothing, Some("u".to_string()), None));
     }
 
     #[cfg(unix)]

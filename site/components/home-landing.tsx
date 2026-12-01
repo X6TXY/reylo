@@ -37,6 +37,7 @@ const SHOWN = [
   'aggregates',
   'aggregates:2',
   'window-functions',
+  'subqueries',
   'returning-inserts',
   'returning-inserts:2',
   'returning-inserts:4',
@@ -45,7 +46,6 @@ const SHOWN = [
   'json-schema',
   // The longest queries last, so that clicking through in order meets the short ones first.
   'oneof',
-  'subqueries:2',
   'bulk-inserts',
   'nested-fetching',
   'typed-json:2',
@@ -439,9 +439,9 @@ function ReyloRows() {
   ));
 }
 
-/** The Subqueries section's lateral join, a query an ORM can't write, over the type it returns. */
+/** The Subqueries section's first query, a column computed from related rows, over the type it returns. */
 function SqlFirst() {
-  const variant = EXAMPLES.find((e) => e.id === 'subqueries:2')?.variants.postgres;
+  const variant = EXAMPLES.find((e) => e.id === 'subqueries')?.variants.postgres;
   if (!variant) return null;
   return (
     <div className="ml-pair rh-import rh-sqlfirst" aria-hidden="true">
@@ -601,31 +601,25 @@ function Drivers() {
 
 /* ── The parts between sections, the call to action and the foot ────────── */
 
-/** The databases and hosts in two rows, as even as their count allows, each centred. */
-const LOGOS = [...DATABASES, ...HOSTS];
-const LOGO_ROWS = [LOGOS.slice(0, Math.ceil(LOGOS.length / 2)), LOGOS.slice(Math.ceil(LOGOS.length / 2))];
-
-/** Under the hero, the databases and hosts Reylo works with, under a small title that says so. */
+/** Under the hero, the databases and hosts Reylo works with: databases on the first row, hosts on the second (2×4 grid on phones). */
 function Logos() {
+  const renderLogo = (t: (typeof DATABASES)[number]) => (
+    <span key={t.name} title={t.name}>
+      <svg viewBox={t.viewBox} fill="currentColor" aria-hidden="true">
+        {t.paths.map((d) => (
+          <path key={d} d={d} />
+        ))}
+      </svg>
+      {t.name.replace(/ and Aurora$/, '')}
+    </span>
+  );
   return (
     <section className="rh-logos" aria-labelledby="rh-works-with">
       <h2 id="rh-works-with" className="rh-logos-title">
         Works with
       </h2>
-      {LOGO_ROWS.map((row, i) => (
-        <div key={i} className="rh-logos-row">
-          {row.map((t) => (
-            <span key={t.name} title={t.name}>
-              <svg viewBox={t.viewBox} fill="currentColor" aria-hidden="true">
-                {t.paths.map((d) => (
-                  <path key={d} d={d} />
-                ))}
-              </svg>
-              {t.name.replace(/ and Aurora$/, '')}
-            </span>
-          ))}
-        </div>
-      ))}
+      <div className="rh-logos-row rh-logos-dbs">{DATABASES.map(renderLogo)}</div>
+      <div className="rh-logos-row rh-logos-hosts">{HOSTS.map(renderLogo)}</div>
     </section>
   );
 }

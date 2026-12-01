@@ -541,6 +541,23 @@ fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -
         }
         let (content, close) = descriptor_text(sql, paren)?;
         let members = members(&content, (paren, close + 1))?;
+        // A member is read at the JSON path its name makes. MySQL writes the path as a string, where
+        // a backslash or a double quote reads by the session's sql_mode, as an escape or as the end
+        // of the key, and SQLite before 3.47 (libSQL's 3.45) ends the key at a double quote however
+        // it is escaped: the member would then be read, and stored, from another key, as null. One
+        // rule holds for both: a name on either holds neither character.
+        if let Some(m) = members.iter().find(|m| matches!(dialect, Dialect::Mysql | Dialect::Sqlite) && m.name.contains(['\\', '"'])) {
+            let why = if dialect == Dialect::Mysql {
+                "since MySQL can read either in the JSON path the member is read at as part of another key, by the session's sql_mode, and its value would then be read as null"
+            } else {
+                "since SQLite before 3.47, as libSQL's is, ends the JSON path the member is read at at a double quote, and its value would then be read as null"
+            };
+            return error(format!("`{}`: a member's name holds no backslash and no double quote, {why}. Rename the member, and for an insert its column.", m.name), m.name_span.0, m.name_span.1);
+        }
+        // Postgres cuts a name to 63 bytes and then reads the JSON key the cut name spells.
+        if let Some(m) = members.iter().find(|m| dialect == Dialect::Postgres && m.name.len() > 63) {
+            return error(format!("This member's name is {} bytes long, and Postgres cuts a name to 63, so the member would be read at the key its cut name spells, as null. Rename the member, and for an insert its column.", m.name.len()), m.name_span.0, m.name_span.1);
+        }
         let mut region = (p.start, close + 1);
         // `INTO <table>`, or on Postgres and SQLite `INTO <table> AS <alias>`.
         let table = after_into(sql, p.start, &lexed.opaque).or_else(|| if dialect == Dialect::Mysql { None } else { after_into_aliased(sql, p.start, &lexed.opaque) });
@@ -2490,6 +2507,33 @@ mod tests {
         assert!(find("select :p::int8 limit :n::int", Dialect::Postgres, &Server::default()).unwrap().is_empty());
         // A `::` inside a string or after something other than a parameter is no cast of one.
         assert!(find("select ':p::int', col from t", Dialect::Mysql, &Server::default()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_member_whose_name_holds_a_backslash_or_a_double_quote_is_refused_at_its_name_where_a_json_path_reads_it() {
+        for sql in [r"select * from :p::rows(`a\b` text) as r", r"insert into t :p::rows(id int, `a\` text)", r"insert into t :p::row(`\\` text)", r#"select * from t join :q::rows(id int, `a"."b` text) as r"#, r#"select * from :p::rows("a\b" text) as r"#, r#"insert into t :p::rows(id int, `a"b` text)"#] {
+            let e = find(sql, Dialect::Mysql, &Server::default()).expect_err(sql);
+            assert!(e.message.contains("Rename the member"), "{sql}: {}", e.message);
+            let at = &sql[e.start..e.end];
+            assert!(at.len() > 2 && at.contains(['\\', '"']) && !at.contains(' '), "{sql}: {at}");
+        }
+        // Every other name is taken, and a backslash or a quote elsewhere in the list is no name's.
+        for sql in ["select * from :p::rows(`it's` text) as r", "select * from :p::rows(`a.b` text) as r", "select * from :p::rows(`a b` text) as r", r#"select * from :p::rows(doc json('{"pattern": "\\d"}')) as r"#] {
+            assert!(find(sql, Dialect::Mysql, &Server::default()).is_ok(), "{sql}");
+        }
+        // SQLite's paths are refused the same; Postgres's column names take both.
+        for sql in [r#"select * from :p::rows("a""b" text) as r"#, r#"insert into t :p::rows("a\b" text)"#] {
+            assert!(find(sql, Dialect::Sqlite, &Server::default()).expect_err(sql).message.contains("SQLite"), "{sql}");
+        }
+        assert!(find(r#"select * from :p::rows("a\b" text, "a""b" text) as r"#, Dialect::Postgres, &Server::default()).is_ok());
+        // Postgres takes a name of 63 bytes, and refuses a longer one, as it would cut it.
+        let named = |name: &str| format!("select * from :p::rows(\"{name}\" text) as r");
+        assert!(find(&named(&"k".repeat(63)), Dialect::Postgres, &Server::default()).is_ok());
+        for name in ["k".repeat(64), "é".repeat(32)] {
+            let sql = named(&name);
+            let e = find(&sql, Dialect::Postgres, &Server::default()).expect_err(&sql);
+            assert!(e.message.contains("cuts a name to 63") && sql[e.start..e.end].contains(&name), "{}", e.message);
+        }
     }
 
     #[test]

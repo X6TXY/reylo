@@ -3,7 +3,7 @@
 import { Variant, VariantTabs } from 'docs-kit/components';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from 'fumadocs-ui/components/ui/tabs';
 import { useState, type ReactNode } from 'react';
-import { DIALECTS, type DialectName } from '@/lib/dialects';
+import { DIALECT_BADGES, DIALECTS, type DialectName } from '@/lib/dialects';
 import { prepaintMarks, usePrepaintReady } from '../docs-kit/src/components/prepaint.tsx';
 import { Check, Chevron, DatabaseLogo, useDatabaseMenu } from './database-menu';
 
@@ -23,7 +23,7 @@ export function DialectTabs({ follow = false, dialects, children }: { follow?: b
   // `dialects` names the strip's, comma-separated, where a panel exists for fewer than all of them.
   const values = dialects ? DIALECTS.filter((d) => dialects.split(',').includes(d)) : DIALECTS;
   return (
-    <VariantTabs group="dialect" values={values} follow={follow}>
+    <VariantTabs group="dialect" values={values} badges={DIALECT_BADGES} follow={follow}>
       {children}
     </VariantTabs>
   );
@@ -93,6 +93,7 @@ function DialectMenu({ values }: { values: readonly DialectName[] }) {
             <TabsTrigger key={v} value={v} onClick={shut}>
               <DatabaseLogo name={v} />
               <span>{v}</span>
+              {DIALECT_BADGES[v] ? <span className="reylo-db-badge">{DIALECT_BADGES[v]}</span> : null}
               <Check />
             </TabsTrigger>
           ))}

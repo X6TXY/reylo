@@ -1,6 +1,6 @@
 {
   "from": "/Users/colin/Documents/docs-kit",
-  "commit": "6593a39",
+  "commit": "101ad75",
   "files": {
     "package.json": "a534c7eff9c325f4ccdeca8901fd4a1a517a27a6afc60bbe1ac052b872d23097",
     "README.md": "4e781e3fecc141dfdbe72cd9d95d30589b22f008c0523201cb52108773a26b74",
@@ -22,13 +22,13 @@
     "src/components/index.ts": "3caa9c253e92ec14ed5fdb5183015fabce2609810ccefefb16cf254cdb4a9633",
     "src/components/mdx.tsx": "b81a8a128bc3f4ece8a65f376998ca745617c906b99e43a082e55649790baffa",
     "src/components/not-found.tsx": "f21d92b67ebe62147a57de74377064cc110508306daa5782dd1eefc5ae37e78f",
-    "src/components/page-list.tsx": "e50375813d9b295bcfb60629f24e9270a136862f08bb504f56247f950dced401",
+    "src/components/page-list.tsx": "1d6341a3edf45897ce3d1a004eb3544522c819cd2c9f62c390f38f1dbc735fb9",
     "src/components/prepaint.tsx": "0fbcf25ed06d8dbca719872a1cb88827679d7cb4d4b7f7e934622948043c7855",
     "src/components/search-trigger.tsx": "cf3f3c1db8a8c2f17a15b7e748e4e3d1013c0e6dae9a3e039e8158b1633b2636",
     "src/components/search.tsx": "4119c454316b1930ba41925f6b68df9a7cf07f5ab9ed173cbe5bc3df2935a612",
     "src/components/shell.tsx": "a0924d93a426a1eb7c0dab422f6a395a9ddb9374c8e17fd3bafd19164da20d7b",
     "src/components/toc-follow.tsx": "eee600c80fe41db17d050457f11167536869f0edafe4ee84af7590b0a02a52d8",
-    "src/components/variant-tabs.tsx": "ddc05f5cb9b57c64e24ae195d203a3348091fd591cc86af465f6fbff6f29a074",
+    "src/components/variant-tabs.tsx": "423f4abc8d938544cdff1f39cb48c2024334373855c90a478ac279335228f9d9",
     "src/mdx/diagnostics.ts": "45bfb8f90ff186fa441dd7a750db5ac892286eec6ee380e4c928c5b1deac23b0",
     "src/mdx/hanging-indent.ts": "8a6c1d306dbe02467b7ac7820a4507bc907ac6c714e65f2c3f60de36aedd22cc",
     "src/mdx/index.ts": "6d3ac9ba70b12d040c5585a3f7b808f928a787574dac7199f0abe24b8d1b9866",
@@ -51,7 +51,7 @@
     "src/search/engine.ts": "1046f5bf4b33d5bfe07fb440dcd1103adb0e8f74ef763a6dacd585ce7730e748",
     "src/search/index.ts": "632413cfa8c6307c94d68faf966837869c2be6591f56e7c13f1bb048e389a1fa",
     "src/site.ts": "c91739cc1d643d8a9e6ca0125c94843e3f1c6d6c1b551b44443dc32aa90a1820",
-    "src/style.css": "130634001d541843a481be73906643280e2589315674ea9dba85af95e22862b1",
+    "src/style.css": "d04f22a0ff0e28c1ca1efd46392ed871d8a08d80799e745f91ec7af46f741ff6",
     "src/sync.mjs": "f10a89b203ee8fa3d7348e98e352cdba90ab5a3844790ec5c3f67311be16a530",
     "src/vite.ts": "d093fba234637904c4b7db27b7d6674022e6ce181dc47ed1394a1f22cfb8b609"
   }

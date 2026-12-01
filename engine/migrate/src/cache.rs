@@ -84,7 +84,7 @@ pub(crate) fn hex(h: &[u8]) -> String {
 /// reader reads, or how it writes a line, changes, so that a release that leaves the reading alone
 /// leaves every stored fingerprint comparable. A test holds each edit to the reader's code to that
 /// choice.
-const READER: u32 = 20;
+const READER: u32 = 21;
 
 /// The catalog reader's part of a fingerprint.
 pub(crate) fn reader_id() -> String {
@@ -227,6 +227,8 @@ impl Cache {
         let libsql = matches!(server, Server::Sqlite { libsql: true, .. });
         let mut h = Sha256::new();
         h.part(b"reylo replay cache 1").part(&*CODE).part(d.name().as_bytes());
+        // A replay read with another list of what the project leaves out reads another schema.
+        h.part(crate::exclude::digest(&crate::exclude::current()).as_bytes());
         let state = server_state(server).await.ok()?;
         h.part(state.as_bytes());
         let target = match d {
@@ -368,7 +370,7 @@ impl Cache {
                         count(|s| s.saved += 1);
                     }
                     admin.batch_execute(&format!("select pg_advisory_unlock(hashtextextended('{name}', 0))")).await.map_err(pg_error)?;
-                    let mut db = Db::Postgres(crate::db::open_postgres(&with_database(url, &shadow_name)).await?);
+                    let mut db = Db::Postgres(crate::db::open_postgres(&with_database(url, &shadow_name)).await?, false);
                     crate::db::mark_platform_names(&mut db, settings).await;
                     return Ok(Shadow { db, name: shadow_name });
                 }
@@ -497,6 +499,9 @@ async fn server_state(server: &mut Server) -> Result<String, Error> {
             let options: Vec<String> = db.rows("pragma compile_options")?.iter().map(|r| r.first().unwrap_or_default().to_string()).collect();
             Ok(format!("libsql {}\n\x1f{}", crate::libsql_local::version(), options.join("\n")))
         }
+        // Each shadow is a new cluster, which no copy of another can start as, and whose catalog a
+        // cached one may not stand for.
+        Server::Dsql { .. } => Err(Error::new("an Aurora DSQL shadow is never cached".into())),
         Server::Sqlite { libsql: false, .. } => {
             let conn = rusqlite::Connection::open_in_memory().map_err(|e| Error::new(e.to_string()))?;
             let mut statement = conn.prepare("pragma compile_options").map_err(|e| Error::new(e.to_string()))?;
@@ -874,7 +879,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "6b49b87ecbc5";
+    const READER_CODE: &str = "57b59338036d";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {

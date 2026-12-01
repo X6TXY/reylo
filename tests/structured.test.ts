@@ -188,6 +188,8 @@ test("a column list that does not read is the type check's error at its place, a
     ["insert into t :p::rows(a? text)", "a?", /may be left out already/],
     ["select * from :p::rows(a? text not null)", "a?", /only where the rows are inserted/],
     ["insert into t :p::row(a text, posts rows(title text))", "rows(title text)", /nested row or rows member is not built yet/],
+    ["select r.b from :p::rows(\"a\"\"b\" text, b text) r", '"a""b"', /no backslash and no double quote, since SQLite/],
+    ["insert into t :p::rows(\"a\\b\" text)", '"a\\b"', /no backslash and no double quote, since SQLite/],
   ];
   try {
     for (const [sql, at, message] of cases) {
@@ -474,29 +476,6 @@ test("Postgres: rows that leave out different keys go in one insert, each such r
   }
 });
 
-/** `sql` analyzed on `conn`, a live session: every query it needs is asked there, and each describe is a prepare there. */
-async function analyzedOn(conn: any, sql: string) {
-  const engine = await loadEngine("mysql");
-  const io: EngineIo = {
-    async describe(text) {
-      try {
-        const s = await conn.prepare(text);
-        const columns = s.statement.columns.map((c: any) => ({ name: c.name, type: c.columnType, flags: c.flags, charset: c.characterSet, length: c.columnLength, decimals: c.decimals, schema: c.schema, org_table: c.orgTable, org_name: c.orgName }));
-        const params = s.statement.parameters.map((c: any) => ({ type: c.columnType, flags: c.flags, charset: c.characterSet }));
-        await s.close();
-        return { kind: "mysql", columns, params };
-      } catch (e) {
-        throw Object.assign(new Error((e as Error).message), { code: String((e as { errno: number }).errno) });
-      }
-    },
-    async query(text, values) {
-      const [rows] = await conn.query({ sql: text, values, rowsAsArray: true });
-      return rows;
-    },
-  };
-  return await engine.analyze(sql, "mysql", io);
-}
-
 test("MySQL: a cast inside what the session reads as a string is sent as it is written, and one outside it is written as MySQL's, whatever the sql_mode", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_structured_strings");
   const u = new URL(own.url);
@@ -520,6 +499,76 @@ test("MySQL: a cast inside what the session reads as a string is sent as it is w
       // The text the server was given, by its own record of this session's statement.
       const [given] = await conn.query({ sql: "select sql_text from performance_schema.prepared_statements_instances where owner_thread_id = ps_current_thread_id() order by statement_id desc limit 1", rowsAsArray: true });
       assert.deepEqual([a.rewritten.sql, given], [sent, [[sent]]], mode);
+    }
+  } finally {
+    await conn.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+/** `sql` analyzed on `conn`, a live session: every query it needs is asked there, and each describe is a prepare there. */
+async function analyzedOn(conn: any, sql: string) {
+  const engine = await loadEngine("mysql");
+  const io: EngineIo = {
+    async describe(text) {
+      try {
+        const s = await conn.prepare(text);
+        const columns = s.statement.columns.map((c: any) => ({ name: c.name, type: c.columnType, flags: c.flags, charset: c.characterSet, length: c.columnLength, decimals: c.decimals, schema: c.schema, org_table: c.orgTable, org_name: c.orgName }));
+        const params = s.statement.parameters.map((c: any) => ({ type: c.columnType, flags: c.flags, charset: c.characterSet }));
+        await s.close();
+        return { kind: "mysql", columns, params };
+      } catch (e) {
+        throw Object.assign(new Error((e as Error).message), { code: String((e as { errno: number }).errno) });
+      }
+    },
+    async query(text, values) {
+      const [rows] = await conn.query({ sql: text, values, rowsAsArray: true });
+      return rows;
+    },
+  };
+  return await engine.analyze(sql, "mysql", io);
+}
+
+test("Postgres: a member whose name is longer than the 63 bytes Postgres keeps is an error at its name, as Postgres would read it from another key", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_structured_long_names");
+  const root = project();
+  try {
+    for (const name of ["k".repeat(64), "é".repeat(32)]) {
+      const sql = `select r."${name}" as v from :p::rows("${name}" text) r`;
+      const a = await analysis(root, own.url, sql);
+      // A diagnostic's offsets are UTF-8 bytes.
+      const bytes = Buffer.from(sql);
+      assert.deepEqual(a.diagnostics.map((d) => [d.code, bytes.subarray(d.start, d.start + d.length).toString(), /cuts a name to 63/.test(d.message)]), [[20, `"${name}"`, true]], sql);
+    }
+    // A name of 63 bytes is taken and read.
+    const q = await built(root, own.url, "long_name_63", `select r."${"k".repeat(63)}" as v from :p::rows("${"k".repeat(63)}" text) r`);
+    assert.deepEqual(plain(await q.run(own.sql, { p: [{ ["k".repeat(63)]: "VALUE" }] })), [{ v: "VALUE" }]);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: a member whose name holds a backslash or a double quote is an error at its name in every sql_mode, as MySQL would read its value from another key", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_structured_member_names", "create table w (`a\\b` varchar(20), `a\".\"b` varchar(20), `it's` varchar(20), n varchar(20))");
+  const u = new URL(own.url);
+  const conn = await driver("mysql2/promise").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  try {
+    for (const mode of ["", "ANSI_QUOTES", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"]) {
+      await conn.query(`set session sql_mode = '${mode}'`);
+      for (const name of ["a\\b", 'a"."b', 'a"b', "a\\"]) {
+        const id = "`" + name + "`";
+        for (const sql of [`select r.${id} as v from :p::rows(${id} text) as r`, `insert into w :p::rows(n varchar(20), ${id} varchar(20))`, `select r.n from :p::rows(n int, ${id} text) as r`]) {
+          const a = await analyzedOn(conn, sql);
+          assert.deepEqual(a.diagnostics.map((d) => [d.code, sql.slice(d.start, d.start + d.length), /Rename the member/.test(d.message)]), [[20, id, true]], `${mode}: ${sql}`);
+        }
+      }
+      // Any other name is taken and read.
+      const taken = await analyzedOn(conn, "select r.`it's` as v from :p::rows(`it's` text) as r");
+      assert.deepEqual(taken.diagnostics, [], mode);
+      const [rows] = await conn.execute({ sql: taken.rewritten.sql, rowsAsArray: true }, [JSON.stringify([{ "it's": "VALUE" }])]);
+      assert.deepEqual(rows, [["VALUE"]], mode);
     }
   } finally {
     await conn.end();

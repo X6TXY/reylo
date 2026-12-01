@@ -501,7 +501,7 @@
   padding-top: 8rem;
 }
 
-/* The lateral join, and under it the type it returns, the editor wide enough for its longest line. */
+/* The subqueries, and under them the type they return, the editor wide enough for its longest line. */
 .rh-sqlfirst .ml-editor {
   width: 80%;
 }
@@ -618,9 +618,9 @@
 }
 
 /* The Migrate landing's rows, whose 1.08 and 1.6 line heights fell between pixels and left the icons in
-   their windows' bars a pixel low. */
+   their windows' bars a pixel low. Whole-pixel lines keep the display rhythm tight. */
 .rh .ml-row-text h2 {
-  line-height: 3rem;
+  line-height: 2.75rem;
 }
 
 .rh .ml-row-text p {
@@ -705,7 +705,122 @@
   }
 }
 
-/* A phone's bar holds the brand, Docs and the star pill. */
+/* Mobile-native layout for `/` and `/migrate`: centred hero, full-width stacked actions,
+   full-width editors with no overlap padding, zero horizontal scroll on the hero code blocks,
+   tight whole-pixel H2 line-heights, and a balanced 3-up database / 2×4 host logo grid. */
+@media (max-width: 699px) {
+  .rh-hero-split {
+    padding-top: 2.25rem;
+    padding-bottom: 3rem;
+    gap: 2.25rem;
+  }
+
+  .rh .ml-hero-words {
+    text-align: center;
+  }
+
+  .rh .ml-hero-words .ml-lede {
+    margin: 0 auto 1.75rem;
+    font-size: 1.0625rem;
+    line-height: 1.5625rem;
+  }
+
+  .rh .ml-hero .ml-big {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+  }
+
+  .rh .ml-hero .ml-box {
+    width: 100%;
+    align-items: stretch;
+  }
+
+  .rh .ml-hero .ml-cmd {
+    width: 100%;
+    height: 3.25rem;
+    padding: 0 0.5rem 0 1rem;
+    font-size: 0.9375rem;
+  }
+
+  .rh .ml-hero .ml-docs {
+    width: 100%;
+    height: 3.25rem;
+    justify-content: center;
+  }
+
+  .rh .ml-hero .ml-docs-primary {
+    height: calc(3.25rem - 1px);
+  }
+
+  .rh .ml-agent {
+    margin-inline: auto;
+  }
+
+  /* Reset desktop narrow-editor widths and overlap padding so stacked phone editors span full width. */
+  .rh-sqlfirst .ml-editor,
+  .rh-agent .ml-editor {
+    width: auto;
+  }
+
+  .rh-sqlfirst .ml-editor > .rh-code,
+  .rh-import .ml-editor > .rh-code,
+  .rh-agent .ml-code {
+    padding-bottom: 1rem;
+  }
+
+  /* Fit both hero code blocks (51-char SQL & 50-char TS) inside 350px without horizontal scrolling. */
+  .rh-import {
+    --rh-code: clamp(0.6rem, 2.62vw, 0.75rem);
+    --rh-lh: 1.125rem;
+  }
+
+  .rh-import .ml-win > .rh-code,
+  .rh-agent .ml-code {
+    padding: 0.875rem 0.75rem;
+  }
+
+  .rh-import .rh-import-ts > .rh-code {
+    padding-bottom: 8.5rem;
+  }
+
+  .rh-agent .rh-import-ts > .rh-code {
+    padding-bottom: calc(8.5rem + var(--rh-lh));
+  }
+
+  .rh-import .rh-hover {
+    top: calc(2.375rem + 0.875rem + 5 * var(--rh-lh) + 4px);
+    left: 0.75rem;
+  }
+
+  .rh-drivers .ml-stack > pre {
+    padding: 0.875rem 0.875rem 1rem;
+    --rh-code: 0.75rem;
+    --rh-lh: 1.25rem;
+  }
+
+  /* Tight whole-pixel H2 line-heights on narrow screens (was 3rem / 48px on 32px text). */
+  .rh .ml-row-text h2,
+  .rh .ml-end h2,
+  .rh .ml-table h2 {
+    font-size: 1.75rem;
+    line-height: 2rem;
+  }
+
+  .rh .rh-section-head h2 {
+    font-size: 2rem;
+    line-height: 2.25rem;
+  }
+
+  .rh .rh-section-head p,
+  .rh .ml-row-text p {
+    font-size: 1rem;
+    line-height: 1.5625rem;
+  }
+}
+
+/* A phone's bar holds the brand, Docs and the star pill, and the logo section forms a clean 3-up
+   database row over a symmetric 2×4 host grid. */
 @media (max-width: 639px) {
   .rh-links > a:not(:first-child) {
     display: none;
@@ -716,6 +831,27 @@
     height: 1.125rem;
   }
 
+  .rh-logos {
+    padding: 0 1.25rem 3.5rem;
+    gap: 1rem;
+    font-size: 0.8125rem;
+  }
+
+  .rh-logos-dbs {
+    gap: 0.75rem 1.5rem;
+  }
+
+  .rh-logos-hosts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.875rem 0.75rem;
+    justify-items: center;
+  }
+
+  .rh-logos svg {
+    height: 1.125rem;
+    max-width: 2rem;
+  }
 }
 
 /* "Copy agent prompt" under the hero's install row (components/home-chrome.tsx): a quiet link with a

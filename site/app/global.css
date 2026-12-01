@@ -688,6 +688,23 @@
   visibility: visible;
 }
 
+/* Hairline neutral preview pill inside the database switcher menu (`.reylo-db-list`). */
+.reylo-db-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px 6px 1px;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 999px;
+  font-family: var(--font-text);
+  font-size: 0.625rem;
+  font-weight: 500;
+  line-height: 12px;
+  letter-spacing: 0.01em;
+  color: var(--color-fd-muted-foreground);
+  white-space: nowrap;
+}
+
 
 /* Setup's optional steps, the editor and the skill: a chip after the name. It is drawn by the
    stylesheet, so the table of contents, the anchor and the section's Markdown keep the name alone. */
@@ -696,14 +713,15 @@
   content: 'Optional';
   display: inline-block;
   margin-left: 0.6rem;
-  padding: 0.1rem 0.5rem;
+  /* Whole-pixel line + +1px top padding keeps IBM Plex Sans optically centred inside the pill. */
+  padding: 3px 8px 2px;
   /* Centred on the heading's capitals: at 0.15em it sat 1.2 to 1.7px low (ink-align.mjs, 2026-11-20). */
   vertical-align: calc(0.15em + 1.45px);
   border: 1px solid var(--color-fd-border);
   border-radius: 999px;
   font-size: 0.7rem;
   font-weight: 500;
-  line-height: 1.4;
+  line-height: 14px;
   letter-spacing: 0.01em;
   color: var(--color-fd-muted-foreground);
 }
@@ -2228,6 +2246,44 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
 
   .ml-foot {
     flex-wrap: wrap;
+    gap: 1.25rem;
+  }
+
+  .ml-foot-links {
+    flex-wrap: wrap;
+    gap: 0.875rem 1.25rem;
+  }
+
+  .ml-license {
+    margin-left: 0;
+  }
+
+  /* On a phone, the end-of-page install row spans full width instead of stacking two narrow boxes. */
+  .ml-end .ml-big {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+  }
+
+  .ml-end .ml-box {
+    width: 100%;
+    align-items: stretch;
+  }
+
+  .ml-end .ml-cmd {
+    width: 100%;
+    height: 3.25rem;
+    padding: 0 0.5rem 0 1rem;
+  }
+
+  .ml-end .ml-copybtn {
+    margin-left: auto;
+  }
+
+  .ml-end .ml-docs {
+    width: 100%;
+    height: 3.25rem;
+    justify-content: center;
   }
 }
 
@@ -2331,14 +2387,30 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
   visibility: visible;
 }
 
+/* Static tabbed windows (`Drivers` and `SchemaKinds`, neither of which turns by itself) hug the
+   chosen tab's height instead of holding blank space for the tallest hidden tab. */
+.ml-kinds .ml-stack > .ml-sql:not([data-on]) {
+  display: none;
+}
+
 /* The diff row's edit: wide enough for the view's longest line, and room at its foot for the
-   migrations window that overlaps it. */
+   migrations window that overlaps it. On a phone the windows stack, so it spans the full column. */
 .ml-edit {
   width: 86%;
 }
 
 .ml-edit .ml-code {
   padding-bottom: 2.5rem;
+}
+
+@media (max-width: 699px) {
+  .ml-edit {
+    width: auto;
+  }
+
+  .ml-edit .ml-code {
+    padding-bottom: 1rem;
+  }
 }
 
 /* A gap in an edited file, the lines left out. */
@@ -2388,6 +2460,8 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
 .star-pill svg {
   width: 1.0625rem;
   height: 1.0625rem;
+  /* GitHub mark and star sat 0.94px low against the tabular-nums cap band (ink-align.mjs). */
+  translate: 0 -0.875px;
 }
 
 .star-pill .star-pill-star {

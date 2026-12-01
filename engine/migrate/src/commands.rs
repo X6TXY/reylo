@@ -31,6 +31,10 @@ pub struct Options {
     pub root: PathBuf,
     /// The project's files as a build holds them, read in place of `dir`, `schema` and `lock`.
     pub embedded: Option<std::sync::Arc<Embedded>>,
+    /// What every read leaves out, the project file's `migrate.exclude`. A command reads it from
+    /// [`crate::exclude::scope`], which the binary and the host's runs open around it; a command called
+    /// on its own runs inside one.
+    pub exclude: reylo_engine_core::config::Exclude,
 }
 
 /// A project's migrations as a build holds them, which `reylo::migrate!()` compiles into a Rust
@@ -113,6 +117,10 @@ pub struct HostRun {
 /// `reylo migrate deploy` on a database the host connects, with the files `opts` holds. The run's
 /// lock is released before it answers, since the host's connection outlives the run.
 pub async fn deploy_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
+    host_run(db, opts, true).await
+}
+
+async fn deploy_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
     let mut lines = Vec::new();
     let (code, held) = HOST_RUN
         .scope(Default::default(), async {
@@ -128,6 +136,10 @@ pub async fn deploy_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Erro
 
 /// `reylo migrate status` on a database the host connects, with the files `opts` holds.
 pub async fn status_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
+    host_run(db, opts, false).await
+}
+
+async fn status_host(db: &mut Db, opts: &Options) -> Result<HostRun, Error> {
     let mut lines = Vec::new();
     let (code, held) = HOST_RUN
         .scope(Default::default(), async {
@@ -136,6 +148,50 @@ pub async fn status_on_host(db: &mut Db, opts: &Options) -> Result<HostRun, Erro
         })
         .await;
     Ok(HostRun { code: code?, lines, problems: held.problems.iter().map(Problem::json).collect(), result: held.result })
+}
+
+/// Runs `run` with what the project leaves out ([`Options::exclude`]): every read takes it from the
+/// scope, and a Postgres session from its settings, which are taken off again once the run ends,
+/// since the host's connection outlives it.
+async fn host_run(db: &mut Db, opts: &Options, deploy: bool) -> Result<HostRun, Error> {
+    crate::exclude::check(&opts.exclude, db.dialect()).map_err(Error::new)?;
+    // Every list, so that one an earlier run left on the host's session, cut short, is replaced.
+    let pg = db.dialect() == Dialect::Postgres;
+    if pg {
+        if let Some(set) = crate::exclude::pg_settings(&opts.exclude, true) {
+            db.exec(&set).await?;
+        }
+    }
+    let result = match partitions_named_alone(db, opts).await {
+        Ok(()) => {
+            // Boxed, so that a host's own stack holds none of the run.
+            let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<HostRun, Error>> + Send + '_>> = if deploy { Box::pin(deploy_host(db, opts)) } else { Box::pin(status_host(db, opts)) };
+            crate::exclude::scope(opts.exclude.clone(), run).await
+        }
+        Err(e) => Err(e),
+    };
+    if pg && !opts.exclude.is_empty() {
+        if let Some(clear) = crate::exclude::pg_settings(&Default::default(), true) {
+            let cleared = db.exec(&clear).await;
+            if result.is_ok() {
+                cleared?;
+            }
+        }
+    }
+    result
+}
+
+/// The refusal of a partition the project's lists leave out without its partitioned table
+/// ([`crate::exclude::pg_partitions_left_out_alone`]), on a Postgres host's session.
+async fn partitions_named_alone(db: &mut Db, opts: &Options) -> Result<(), Error> {
+    if db.dialect() != Dialect::Postgres || !crate::exclude::may_leave_out_partitions(&opts.exclude) {
+        return Ok(());
+    }
+    let named: Vec<(String, String)> = db.rows(&crate::exclude::pg_partitions_left_out_alone()).await?.iter().map(|r| (r.text("part").to_string(), r.text("root").to_string())).collect();
+    match crate::exclude::partition_refusal(&named) {
+        Some(refusal) => Err(Error::new(refusal)),
+        None => Ok(()),
+    }
 }
 
 /// The host's runs are `Send`, so an app can spawn one, or await it in a handler.
@@ -160,6 +216,9 @@ tokio::task_local! {
 
 /// Releases the lock [`lock`] took on a connection that stays open after the run.
 async fn unlock(db: &mut Db) -> Result<(), Error> {
+    if db.is_dsql() {
+        return Ok(());
+    }
     match db.dialect() {
         Dialect::Postgres => db.exec("select pg_advisory_unlock(hashtextextended('reylo_migrate', 0))").await,
         Dialect::Mysql => db.exec("do release_lock(concat('reylo_migrate_', left(sha2(coalesce(database(), ''), 256), 32)))").await,
@@ -601,7 +660,11 @@ async fn fingerprint_of(db: &mut Db, lines: &[String]) -> Result<String, Error> 
     for line in fingerprinted(lines, db.dialect()) {
         digest.part(line.as_bytes());
     }
-    Ok(format!("{}:{version}:{}", crate::cache::reader_id(), crate::cache::hex(&digest.finish())))
+    // What the project leaves out is part of how the database was read: a fingerprint read with
+    // another list compares with none.
+    let left_out = crate::exclude::digest(&crate::exclude::current());
+    let reader = if left_out.is_empty() { crate::cache::reader_id() } else { format!("{}+{left_out}", crate::cache::reader_id()) };
+    Ok(format!("{reader}:{version}:{}", crate::cache::hex(&digest.finish())))
 }
 
 async fn set_fingerprint(db: &mut Db, name: &str, value: &str) -> Result<(), Error> {
@@ -620,6 +683,12 @@ async fn set_fingerprint(db: &mut Db, name: &str, value: &str) -> Result<(), Err
 /// held apart by the server's own write lock and the history, whose row each migration writes in
 /// its own transaction: one of the two fails, changing nothing.
 async fn lock(db: &mut Db, opts: &Options) -> Result<Option<std::fs::File>, Error> {
+    // Aurora DSQL has no advisory locks: two runs at once are held apart by the history, as a
+    // libSQL server's are, since each migration's row is written once and the second writer's
+    // commit conflicts.
+    if db.is_dsql() {
+        return Ok(None);
+    }
     match db.dialect() {
         // Asked for in short statements, with the waits between them outside any: a session blocked
         // in `pg_advisory_lock` holds its statement's snapshot all the while, and the run holding the
@@ -931,7 +1000,7 @@ async fn holders(db: &mut Db) -> String {
 async fn limit_lock_wait(db: &mut Db) -> Result<(), Error> {
     match db {
         #[cfg(feature = "cli")]
-        Db::Postgres(_) => db.exec(&format!("set local lock_timeout = '{LOCK_TIMEOUT_MS}ms'")).await,
+        Db::Postgres(..) => db.exec(&format!("set local lock_timeout = '{LOCK_TIMEOUT_MS}ms'")).await,
         // MySQL counts whole seconds, at least one.
         #[cfg(feature = "cli")]
         Db::Mysql(_) => db.exec("set session lock_wait_timeout = 1").await,
@@ -955,6 +1024,9 @@ async fn reset_lock_wait(db: &mut Db) -> Result<(), Error> {
 
 async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> Result<(), Ran> {
     let d = db.dialect();
+    if db.is_dsql() {
+        return run_on_dsql(db, m, record).await;
+    }
     if runs_alone(&m.sql, d) {
         if record.is_some() {
             insert_row(db, m, false, None).await?;
@@ -1054,6 +1126,45 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> R
     let on = if d == Dialect::Sqlite { db.exec("pragma foreign_keys = on").await } else { Ok(()) };
     result?;
     on.map_err(Ran::Partly)
+}
+
+/// A migration on Aurora DSQL, which runs a DDL statement only in a transaction of its own, with no
+/// row's change beside it: its row is marked started first, each statement runs in a transaction of
+/// its own ([`crate::dsql::run_statements`]), and the row is marked applied last. A run cut off
+/// between the last statement and that mark leaves the row started, which the next deploy refuses
+/// with `reylo migrate history push` to record it, the statements being in place.
+#[cfg(feature = "cli")]
+async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> Result<(), Ran> {
+    let d = db.dialect();
+    if record.is_some() {
+        insert_row(db, m, false, None).await?;
+    }
+    if let Err(e) = crate::dsql::run_statements(db, &m.sql).await {
+        // Nothing of it is in place, so its row goes too, and the file can run again as written.
+        if record.is_some() && !matches!(e, Ran::Partly(_)) {
+            if let Ok(history) = history_table(db).await {
+                let _ = db.exec_with(&format!("delete from {history} where name = {}", db.param(1)), &[&m.name]).await;
+            }
+        }
+        return Err(e);
+    }
+    if let Some(stamp) = record {
+        let mark = stamp.mark(db).await.unwrap_or_else(|_| PENDING.to_string());
+        let history = history_table(db).await.map_err(Ran::Partly)?;
+        // Only the row this run started, still marked so: one gone or finished meanwhile means
+        // something else settled it, and the run says what it ran rather than record it twice.
+        let marked = db.rows(&format!("update {history} set applied_at = {}, fingerprint = {} where name = {} and applied_at is null returning name", now_sql(d, &history), crate::db::literal(&mark), crate::db::literal(&m.name))).await.map_err(Ran::Partly)?;
+        if marked.is_empty() {
+            return Err(Ran::Partly(Error::new(format!("{} ran, but its history row was settled by another run meanwhile", m.name))));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "cli"))]
+async fn run_on_dsql(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>) -> Result<(), Ran> {
+    let _ = (db, m, record);
+    Err(Ran::Failed(Error::new("Aurora DSQL is migrated by the reylo command".into())))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2807,11 +2918,11 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     if !problems.is_empty() {
         return Ok(Plan { problems: with_stamp(problems), ..Plan::default() });
     }
-    // MySQL commits a migration's DDL before its row is finished, so a row marked started may be one
+    // MySQL and Aurora DSQL commit a migration's DDL before its row is finished, so a row marked started may be one
     // whose change is in place, and the schema can't always say: a truncate, or a swap of two names,
     // leaves it as it was. Nothing runs until someone says which: a deploy refuses here, and the dry
     // run says so beside whatever else it finds.
-    let cut_off = history.iter().find(|r| !r.applied).filter(|_| d == Dialect::Mysql).map(|r| cut_off_problem(r, &files, &dir, running, d));
+    let cut_off = history.iter().find(|r| !r.applied).filter(|_| commits_each_statement(db)).map(|r| cut_off_problem(r, &files, &dir, running, db));
     if let (Some(problem), None) = (&cut_off, &server) {
         return Ok(Plan { problems: with_stamp(vec![problem.clone()]), ..Plan::default() });
     }
@@ -3302,6 +3413,9 @@ async fn plan_text(from: &mut Db, to: &mut Db, declared: Option<&str>) -> Option
     let alterer = crate::diff::alterer(from).await.ok()?;
     let mut plan = crate::diff::plan(&current, &target, alterer.as_ref());
     style(from, &mut plan, &target).await.ok()?;
+    if from.is_dsql() {
+        plan.statements = crate::dsql::plan(&plan.statements);
+    }
     (!plan.statements.is_empty()).then(|| plan.sql())
 }
 
@@ -3703,9 +3817,10 @@ async fn open(opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize)
     }
 }
 
-/// The refusal of what the project has that uses a table every comparison leaves out, a history table
-/// or another tool's: a view that reads one, a foreign key to one, a routine whose body reads one, a
-/// default that takes one's sequence, a publication that lists one or covers another tool's schema
+/// The refusal of what the project has that uses an object every comparison leaves out, a history
+/// table, another tool's or one the project's `migrate.exclude` names: a view that reads one, a
+/// foreign key to one, a routine whose body reads one, a default that takes one's sequence or calls
+/// one's function, a trigger that runs one, a publication that lists one or covers another tool's schema
 /// (whose next change would replace its list, and drop them from it), each as the catalog reads it (an extension's or a platform's own
 /// object is none of the project's). init.sql makes none of what it uses, so it couldn't make them.
 #[cfg(feature = "cli")]
@@ -3726,31 +3841,71 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
             } else {
                 String::new()
             };
+            // What of the project's depends on a left-out object, `hc` in `from`: a view's rule, a
+            // constraint, a default, a trigger, a policy, an index, a table (a column's type, a parent
+            // it inherits), a domain or a routine of the project's.
+            let users = |from: &str, class: &str, left_out: &str, apart: &str| {
+                format!(
+                    "select distinct case when rw.oid is not null then pg_describe_object('pg_class'::regclass, rw.ev_class, 0)
+                        when co.contypid <> 0 then 'constraint ' || quote_ident(co.conname) || ' on type ' || format_type(co.contypid, null)
+                        else pg_describe_object(dd.classid, dd.objid, 0) end as what,
+                      pg_describe_object('{class}'::regclass, hc.oid, 0) as uses
+                    from {from}
+                      join pg_depend dd on dd.refclassid = '{class}'::regclass and dd.refobjid = hc.oid and dd.deptype = 'n'
+                      left join pg_rewrite rw on dd.classid = 'pg_rewrite'::regclass and rw.oid = dd.objid
+                      left join pg_constraint co on dd.classid = 'pg_constraint'::regclass and co.oid = dd.objid
+                      left join pg_attrdef ad on dd.classid = 'pg_attrdef'::regclass and ad.oid = dd.objid
+                      left join pg_trigger tg on dd.classid = 'pg_trigger'::regclass and tg.oid = dd.objid
+                      left join pg_policy po on dd.classid = 'pg_policy'::regclass and po.oid = dd.objid
+                      left join pg_index ix on dd.classid = 'pg_class'::regclass and ix.indexrelid = dd.objid
+                      left join pg_class dr on dd.classid = 'pg_class'::regclass and dr.oid = dd.objid and ix.indexrelid is null
+                      left join pg_proc pr on dd.classid = 'pg_proc'::regclass and pr.oid = dd.objid
+                      left join pg_class dc on dc.oid = coalesce(rw.ev_class, nullif(co.conrelid, 0), ad.adrelid, tg.tgrelid, po.polrelid, ix.indrelid, dr.oid)
+                      left join pg_type dt on dc.oid is null and dt.oid = coalesce(case when dd.classid = 'pg_type'::regclass then dd.objid end, nullif(co.contypid, 0))
+                      join pg_namespace dn on dn.oid = coalesce(dc.relnamespace, pr.pronamespace, dt.typnamespace)
+                    where {left_out} and {apart} and {}
+                      and (dc.oid is null or (not {} and {} and {})) and (tg.oid is null or (not tg.tgisinternal and not {}))
+                      and (pr.oid is null or (not {} and {} and {}))",
+                    crate::catalog::pg_user_ns("dn.nspname"),
+                    crate::catalog::pg_left_out_relation("dc", "dn"),
+                    crate::catalog::not_extension("pg_class", "dc"),
+                    crate::catalog::project_relation("dc", "dn"),
+                    crate::catalog::pg_tool_trigger("tg"),
+                    crate::catalog::pg_tool_function("pr"),
+                    crate::catalog::not_extension("pg_proc", "pr"),
+                    crate::catalog::not_platform("pr.proowner")
+                )
+            };
+            let relations = users("pg_class hc join pg_namespace hn on hn.oid = hc.relnamespace", "pg_class", &crate::catalog::pg_left_out_relation("hc", "hn"), "dc.oid is distinct from hc.oid");
+            // A routine every comparison leaves out: another tool's, or in a schema another tool keeps,
+            // an extension's there among them.
+            let routines = users(
+                "pg_proc hc join pg_namespace hn on hn.oid = hc.pronamespace",
+                "pg_proc",
+                &format!("({} or {})", crate::catalog::pg_tool_function("hc"), crate::catalog::pg_tool_schema("hn.nspname")),
+                "pr.oid is distinct from hc.oid",
+            );
+            // A type every comparison leaves out: in a schema another tool keeps, or a left-out
+            // relation's row type, or an array of one.
+            let types = users(
+                "pg_type hc join pg_namespace hn on hn.oid = hc.typnamespace",
+                "pg_type",
+                &format!(
+                    "({} or exists (select 1 from pg_type te join pg_class tr on tr.oid = te.typrelid join pg_namespace trn on trn.oid = tr.relnamespace where te.oid in (hc.oid, hc.typelem) and {}))",
+                    crate::catalog::pg_tool_schema("hn.nspname"),
+                    crate::catalog::pg_left_out_relation("tr", "trn")
+                ),
+                "dc.oid is distinct from hc.typrelid",
+            );
             db.rows(&format!(
-                "select distinct case when rw.oid is not null then pg_describe_object('pg_class'::regclass, rw.ev_class, 0) else pg_describe_object(dd.classid, dd.objid, 0) end as what,
-                  pg_describe_object('pg_class'::regclass, hc.oid, 0) as uses
-                from pg_class hc join pg_namespace hn on hn.oid = hc.relnamespace
-                  join pg_depend dd on dd.refclassid = 'pg_class'::regclass and dd.refobjid = hc.oid and dd.deptype = 'n'
-                  left join pg_rewrite rw on dd.classid = 'pg_rewrite'::regclass and rw.oid = dd.objid
-                  left join pg_constraint co on dd.classid = 'pg_constraint'::regclass and co.oid = dd.objid
-                  left join pg_attrdef ad on dd.classid = 'pg_attrdef'::regclass and ad.oid = dd.objid
-                  left join pg_proc pr on dd.classid = 'pg_proc'::regclass and pr.oid = dd.objid
-                  left join pg_class dc on dc.oid = coalesce(rw.ev_class, co.conrelid, ad.adrelid)
-                  join pg_namespace dn on dn.oid = coalesce(dc.relnamespace, pr.pronamespace)
-                where {} and dc.oid is distinct from hc.oid and {}
-                  and (dc.oid is null or (not {} and {} and {})) and (pr.oid is null or ({} and {}))
+                "{relations}
+                union all {routines}
+                union all {types}
                 union all select distinct pg_describe_object('pg_publication'::regclass, pb.oid, 0), pg_describe_object('pg_class'::regclass, pc.oid, 0)
                 from pg_publication_rel pbr join pg_publication pb on pb.oid = pbr.prpubid join pg_class pc on pc.oid = pbr.prrelid join pg_namespace pn on pn.oid = pc.relnamespace
                 where {} and coalesce((to_jsonb(pbr) ->> 'prexcept')::boolean, false) = false and not {} and {}
                 {covered}
                 order by 1, 2",
-                crate::catalog::pg_left_out_relation("hc", "hn"),
-                crate::catalog::pg_user_ns("dn.nspname"),
-                crate::catalog::pg_left_out_relation("dc", "dn"),
-                crate::catalog::not_extension("pg_class", "dc"),
-                crate::catalog::project_relation("dc", "dn"),
-                crate::catalog::not_extension("pg_proc", "pr"),
-                crate::catalog::not_platform("pr.proowner"),
                 crate::catalog::pg_left_out_relation("pc", "pn"),
                 crate::catalog::pg_tool_publication("pb"),
                 crate::catalog::not_platform("pb.pubowner")
@@ -3781,12 +3936,12 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
     if uses.is_empty() {
         return Ok(vec![]);
     }
-    let mut problem = Problem::new("uses-left-out", "This database's schema uses tables Reylo leaves out");
+    let mut problem = Problem::new("uses-left-out", "This database's schema uses objects Reylo leaves out");
     for (what, used) in &uses {
         problem = problem.note(format!("{what} uses {used}"));
     }
     Ok(vec![problem
-        .note("Reylo leaves out migration tools' history tables and the tables other tools keep in a database, so init.sql can't make what uses them.")
+        .note("Reylo leaves out migration tools' history tables, what other tools keep in a database and what migrate.exclude in .reylo.yaml names, so init.sql can't make what uses them.")
         .fix("Drop or change each, then start again", &["reylo migrate init"])])
 }
 
@@ -4172,9 +4327,19 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     ensure_history(db).await?;
     drop_leftovers(db, &plan.leftovers, log).await?;
     let started: Vec<&str> = history.iter().filter(|r| !r.applied).map(|r| r.name.as_str()).collect();
-    // Rows marked started belong to pending migrations: they are written again below.
-    let history_name = history_table(db).await?;
-    db.exec(&format!("delete from {history_name} where applied_at is null")).await?;
+    // On Aurora DSQL the check refused any it read, so one here is a deploy's that started since.
+    if let Some(r) = history.iter().find(|r| !r.applied).filter(|_| db.is_dsql()) {
+        let (files, _) = opts.migrations()?;
+        return Ok(refuse(&[cut_off_problem(r, &files, &shown(&opts.dir), false, db)], log));
+    }
+    // Rows marked started belong to pending migrations: they are written again below. On Aurora DSQL,
+    // which has no lock to hold deploys apart, the check refused any it read, so one here was written
+    // since by a deploy running now: it stays, and this run's own row for that migration conflicts
+    // with it, so the migration runs once.
+    if !db.is_dsql() {
+        let history_name = history_table(db).await?;
+        db.exec(&format!("delete from {history_name} where applied_at is null")).await?;
+    }
     let mut rows = Rows::new(format!("Applying to {}", shown_url(&opts.url)), plan.pending.iter().map(|m| m.name.as_str()));
     let d = db.dialect();
     let mut code = 0;
@@ -4822,13 +4987,21 @@ fn started_file<'a>(row: &HistoryRow, files: &'a [Migration], d: Dialect) -> Opt
 /// is run by hand first, while the row still holds every deploy back, so nothing the migrations run
 /// after it runs before it. Then history push settles it: it records the migration where its change
 /// is in place, or the schema can't show it, and takes it out to run again where it never ran.
-fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bool, d: Dialect) -> Problem {
+fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bool, db: &Db) -> Problem {
+    let d = db.dialect();
     if running {
         return Problem::new("migrate-running", "Another run of reylo migrate holds this database").note(format!("It may be a deploy running {} now: look again once it finishes.", row.name));
     }
     let file = started_file(row, files, d);
     let path = file.map(|f| shown(&f.path)).unwrap_or_else(|| format!("{dir}/{}", row.name));
-    let mut problem = Problem::new("cut-off-unsettled", format!("A deploy was cut off while it ran {}", row.name)).note("MySQL commits a migration's change before its history row is finished, so it may have run.");
+    let mut problem = if db.is_dsql() {
+        // DSQL has no lock a deploy holds, so a row marked started may be another deploy's, running now.
+        Problem::new("cut-off-unsettled", format!("A deploy is running {0}, or one was cut off while it ran it", row.name))
+            .note("Aurora DSQL commits each statement of a migration before its history row is finished, so it may have run.")
+            .note("If another deploy may be running, look again once it finishes.")
+    } else {
+        Problem::new("cut-off-unsettled", format!("A deploy was cut off while it ran {}", row.name)).note("MySQL commits a migration's change before its history row is finished, so it may have run.")
+    };
     if file.is_none() {
         problem = problem.note(format!("No file reads as it did when it started. Write this back to {path} first:")).sql(&row.sql);
     }
@@ -4836,6 +5009,21 @@ fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bo
         .fix("If it's a change the schema can't show, such as a truncate, and it didn't run, run it by hand first", &[&format!("reylo run --url <url> --file {}", shell_word(&path))])
         .fix("Then settle it from the schema, running nothing", &["reylo migrate history push --url <url>"])
         .note("That records it where its change is in place, or the schema can't show it, and takes it out to run again where it never ran.")
+}
+
+/// Whether the database commits each DDL statement on its own: MySQL, and Aurora DSQL, which runs
+/// each in a transaction of its own. There nothing a push, a reset or a rewind runs can be rolled
+/// back, a migration's change is committed before its history row is finished (so a row marked
+/// started holds every deploy back until someone says whether it ran), and a refused plan renames
+/// back the tables it renamed. Every such rule asks this, so that none names one database and not
+/// the other.
+fn commits_each_statement(db: &Db) -> bool {
+    db.dialect() == Dialect::Mysql || db.is_dsql()
+}
+
+/// Why part of a change may be in place on a database that [`commits_each_statement`].
+fn commits_each_statement_note(db: &Db) -> &'static str {
+    if db.is_dsql() { "Aurora DSQL commits each statement" } else { "MySQL commits each statement" }
 }
 
 /// Whether another session holds this MySQL database's migration lock: a deploy running now.
@@ -5350,7 +5538,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     shadows.taint(lane);
     let d = shadows.db(lane).dialect();
     // On MySQL, where a change is a migration per statement, a table a pending one made has no rows.
-    let made = if d == Dialect::Mysql { crate::locks::mysql_tables_made(pending.iter().map(|m| m.sql.as_str())) } else { Default::default() };
+    let mut made = BTreeSet::new();
     let alterer = crate::diff::alterer(shadows.db(lane)).await.ok();
     let mut before = crate::diff::read(shadows.db(lane)).await.ok();
     // The schema the target has, the one its migrations left: what is not in it has no rows there.
@@ -5381,14 +5569,18 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         let watched = crate::locks::run_watched(shadows.db(lane), m).await;
         let watched = match watched {
             Ok(found) => shadows.after(lane, pg_cron, Ok(())).await?.map(|()| found),
-            Err(e) => shadows.after(lane, pg_cron, Err(e)).await?.map(|()| Vec::new()),
+            Err(e) => shadows.after(lane, pg_cron, Err(e)).await?.map(|()| Default::default()),
         };
-        let hazards = match watched {
+        let watched = match watched {
             Ok(found) => found,
             // The check already tried each pending migration: one that fails here says nothing more.
             Err(_) => break,
         };
-        out.extend(hazards.into_iter().filter(|h| !made.contains(&h.table.to_lowercase())).map(|h| (m.name.clone(), Finding::said(h.what))));
+        if d == Dialect::Mysql {
+            crate::locks::mysql_make_tables(&m.sql, &mut made);
+        }
+        let watched = watched.without(&made);
+        out.extend(watched.hazards.into_iter().chain(watched.unknown).map(|h| (m.name.clone(), Finding::said(h.what))));
         let after = crate::diff::read(shadows.db(lane)).await.ok();
         if let (Some(from), Some(to), Some(alterer), Some(here)) = (&before, &after, &alterer, &here) {
             let (lost, narrowed) = losses(from, to, alterer.as_ref(), &m.sql, d);
@@ -6968,18 +7160,18 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     }
     let l = read_lock(opts).unwrap_or_default();
     let order: Vec<Migration> = if lock_free(opts) { files.clone() } else { l.entries.iter().filter_map(|e| files.iter().find(|f| f.name == e.name).cloned()).collect() };
-    // A MySQL row a cut-off run started is the only record that its change may be in place: one that
+    // A MySQL or Aurora DSQL row a cut-off run started is the only record that its change may be in place: one that
     // no migration this command records reads as isn't taken out, which would let the next deploy
     // run it again. That is a file edited, deleted or renamed into several, or one the lock doesn't
     // list yet.
     // The file is found among every migration file, so that one an earlier migration reads the same
     // as is no match, and must be one the lock lists.
     let listed = |f: &Migration| order.iter().any(|o| o.name == f.name);
-    if d == Dialect::Mysql {
+    if commits_each_statement(db) {
         if let Some(r) = before_rows.iter().find(|r| !r.applied && !started_file(r, &files, d).is_some_and(listed)) {
             let problem = match started_file(r, &files, d) {
                 Some(f) => Problem::new("cut-off-unlocked", format!("The lock doesn't list {}, which a deploy cut off here started", f.name)).note("History push records only what the lock lists, so it keeps the run's row until the lock lists that file."),
-                None => cut_off_problem(r, &files, &shown(&opts.dir), false, d),
+                None => cut_off_problem(r, &files, &shown(&opts.dir), false, db),
             };
             return Ok(refuse(&[problem], log));
         }
@@ -7215,6 +7407,12 @@ async fn history_push_on(db: &mut Db, server: &mut Server, opts: &Options, init:
     let history = history_table(db).await?;
     db.exec(if d == Dialect::Mysql { "start transaction" } else { "begin" }).await?;
     let written = async {
+        // Aurora DSQL has no lock to hold a deploy off meanwhile: where the history changed since it
+        // was read, as a deploy marking a migration started changes it, nothing is written. A row
+        // written after this transaction began is outside what it reads, and so what it deletes.
+        if db.is_dsql() && read_history(db).await?.iter().map(|r| (&r.name, r.applied)).ne(before.iter().map(|r| (&r.name, r.applied))) {
+            return Err(Error::new("another run changed this database's history while history push read it: look again once it finishes".into()));
+        }
         let names: Vec<String> = recorded[..kept].iter().map(|f| crate::db::literal(&f.name)).collect();
         if names.is_empty() {
             db.exec(&format!("delete from {history}")).await?;
@@ -7651,9 +7849,9 @@ async fn lock_from_history_on(db: &mut Db, server: &mut Server, opts: &Options, 
     let schema_sql = opts.schema_text();
     let mut problems = applied_unlike(opts, &history, &files, d);
     if let Some(r) = history.iter().find(|r| !r.applied) {
-        // On MySQL, dev would run it again whether or not its change is in place.
-        problems.push(if d == Dialect::Mysql {
-            cut_off_problem(r, &files, &shown(&opts.dir), false, d)
+        // On MySQL and Aurora DSQL, dev would run it again whether or not its change is in place.
+        problems.push(if commits_each_statement(db) {
+            cut_off_problem(r, &files, &shown(&opts.dir), false, db)
         } else {
             Problem::new("run-cut-off", "A run on this database was cut off before it finished").fix("Finish it first", &["reylo migrate dev"])
         });
@@ -7757,6 +7955,17 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     .await;
     shadows.finish().await;
     let (lines, target) = empty?;
+    let shared = crate::catalog::pg_schemas_holding_left_out(db).await?;
+    if !shared.is_empty() {
+        let mut problem = Problem::new("reset-shared-schema", "This database's schemas hold objects Reylo leaves out");
+        for schema in &shared {
+            problem = problem.note(format!("schema {schema} holds another tool's objects, or what migrate.exclude in .reylo.yaml names"));
+        }
+        let problem = problem
+            .note("A reset drops every schema of the project's and the migrations make it again, which Postgres refuses while it holds them.")
+            .fix("Move them to a schema of their own that no migration makes, name it under migrate.exclude.schemas, then reset again", &["reylo db reset"]);
+        return Ok(refuse(&[problem], log));
+    }
     let counts = table_rows(db).await?;
     let d = db.dialect();
     // The extensions the project's files create go too: they create them again.
@@ -7774,7 +7983,7 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     let had_history = has_history(db).await? && !read_history(db).await?.is_empty();
     if has_history(db).await? {
         let forget = format!("delete from {}", history_table(db).await?);
-        if d == Dialect::Mysql {
+        if commits_each_statement(db) {
             db.exec(&forget).await?;
         } else {
             then.push(forget);
@@ -7784,10 +7993,10 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
         Err(Unreached::Refused(problems)) => return Ok(refuse(&problems, log)),
         Err(Unreached::Differs(now, expect)) => {
             let problem = Problem::new("reset-incomplete", "Reylo can't drop everything on this database").lines(describe_diff("this database", &now, "an empty database", &expect));
-            if d != Dialect::Mysql {
+            if !commits_each_statement(db) {
                 return Ok(refuse(&[problem], log));
             }
-            print_problems(&[problem.note("MySQL commits each statement, so it is part of the way there, and its history is empty.").fix("Run every migration again", &["reylo migrate dev"])], log);
+            print_problems(&[problem.note(format!("{}, so it is part of the way there, and its history is empty.", commits_each_statement_note(db))).fix("Run every migration again", &["reylo migrate dev"])], log);
             return Ok(1);
         }
         Ok((_, plan)) => {
@@ -7962,6 +8171,7 @@ pub async fn create(opts: &Options, name: &str, choices: &Choices, log: Log<'_>)
                 (true, true) => "so that none blocks writes to a table while it reads every row, and none uses an enum value it adds",
                 (true, false) => "so that none blocks writes to a table while it reads every row",
                 (false, true) => "since Postgres can't use a new enum value in the migration that adds it",
+                (false, false) if crate::db::names_dsql(&opts.url) => "one per statement, since Aurora DSQL runs one DDL statement in a transaction",
                 (false, false) => "one per statement, since MySQL commits each DDL statement on its own",
             };
             log(&format!("{} Wrote {} migrations, {why}:", paint("green", "✓"), many.len()));
@@ -9258,8 +9468,8 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         Ok(Ok((plan, assumed, dropped)))
     }
     .await;
-    // MySQL commits each rename on its own, so a refusal renames the tables back.
-    if d == Dialect::Mysql && !renamed_tables.is_empty() && !matches!(settled, Ok(Ok(_))) {
+    // MySQL and Aurora DSQL commit each rename on their own, so a refusal renames the tables back.
+    if commits_each_statement(db) && !renamed_tables.is_empty() && !matches!(settled, Ok(Ok(_))) {
         let back: Vec<(String, String, bool)> = renamed_tables.iter().rev().map(|(old, new, _)| (new.clone(), old.clone(), true)).collect();
         for statement in table_rename_statements(d, &target.schema, &before, &back) {
             db.script(&format!("{statement};")).await?;
@@ -9286,6 +9496,16 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         }
         other => other.map(|r| r.map(|(plan, assumed, _)| (plan, assumed))),
     };
+    // On Aurora DSQL, each statement as DSQL runs it, and no validation it can't run.
+    let dsql = d == Dialect::Postgres && db.is_dsql();
+    let settled = settled.map(|r| {
+        r.map(|(mut plan, assumed)| {
+            if dsql {
+                plan.statements = crate::dsql::plan(&plan.statements);
+            }
+            (plan, assumed)
+        })
+    });
     settled.map(|r| r.map(|(plan, assumed)| Settled { renames, plan, assumed, tables, after_tables, after_columns }))
 }
 
@@ -9324,6 +9544,11 @@ fn column_rename_statements(plan: &crate::diff::Plan, renamed: &[&(String, Strin
 /// `db` is in one already (`live`: a push's). Whether it ran.
 #[cfg(feature = "cli")]
 async fn run_or_undo(db: &mut Db, sql: &str, live: bool) -> Result<bool, Error> {
+    // Aurora DSQL has no savepoint, and commits each statement: what runs stays, and a failure part
+    // way is said as one, with what ran in place.
+    if db.is_dsql() {
+        return db.script(sql).await.map(|()| true);
+    }
     let (open, keep, undo) = if live { ("savepoint reylo_renames", "release savepoint reylo_renames", "rollback to savepoint reylo_renames") } else { ("begin", "commit", "rollback") };
     db.exec(open).await?;
     if db.script(sql).await.is_ok() {
@@ -9335,6 +9560,13 @@ async fn run_or_undo(db: &mut Db, sql: &str, live: bool) -> Result<bool, Error> 
         db.exec(keep).await?;
     }
     Ok(false)
+}
+
+/// Whether a statement [`following_renames`] wrote renames a view's or a materialized view's column.
+#[cfg(feature = "cli")]
+fn renames_a_view(statement: &str) -> bool {
+    let lower = statement.trim_start().to_ascii_lowercase();
+    lower.starts_with("alter view ") || lower.starts_with("alter materialized view ")
 }
 
 /// What follows the column renames `renamed` (each an old column's id and the new one's) once they
@@ -9423,6 +9655,10 @@ async fn columns_renamed_first(db: &mut Db, plan: &crate::diff::Plan, current: &
     }
     let mut now = crate::diff::read(db).await?;
     let following = following_renames(db, &now, target, &first).await?;
+    // On Aurora DSQL, where what runs stays, a view's rename is left out, since one failing would leave
+    // the others in place: the views are made again as the plan writes them. A sequence's rename stays,
+    // since making a sequence again would start its counter over.
+    let following: Vec<String> = if db.is_dsql() { following.into_iter().filter(|s| !renames_a_view(s)).collect() } else { following };
     if !following.is_empty() && run_or_undo(db, &sql(&following), live).await? {
         ran.extend(following);
         now = crate::diff::read(db).await?;
@@ -9574,8 +9810,10 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         }
         // On Postgres, a plan that would hold a lock that blocks writes to a table with rows while it
         // reads them all is written in the shape that doesn't, as several files (`locks`).
-        let existing = if d == Dialect::Postgres { crate::locks::existing(shadows.db(c)).await? } else { Default::default() };
-        let mut split = crate::locks::lock_safe(&plan, &existing);
+        // DSQL takes no lock, and runs one DDL statement in a transaction: each is a file of its own.
+        let dsql = matches!(shadows.server, Server::Dsql { .. });
+        let existing = if d == Dialect::Postgres && !dsql { crate::locks::existing(shadows.db(c)).await? } else { Default::default() };
+        let mut split = if dsql { None } else { crate::locks::lock_safe(&plan, &existing) };
         let commits = plan.statements.iter().filter(|s| *s == crate::diff::COMMIT).count();
         // The plan runs on the replay as `deploy` will run its files: one file in one transaction (on
         // SQLite with foreign keys off until it is checked), on MySQL a file per statement, and the
@@ -9583,29 +9821,32 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let pieces = |split: &Option<Vec<Vec<String>>>, plan: &crate::diff::Plan| -> Vec<String> {
             match split {
                 Some(files) => crate::locks::file_texts(plan, files),
-                None if d == Dialect::Mysql => plan.runnable().cloned().collect(),
+                None if d == Dialect::Mysql || dsql => plan.runnable().cloned().collect(),
                 None => vec![plan.runnable().map(|s| format!("{};", s.trim_end())).collect::<Vec<_>>().join("\n")],
             }
         };
-        let run_pieces = async |db: &mut Db, sqls: Vec<String>| -> Result<(Option<String>, Vec<crate::locks::Hazard>), Error> {
-            let mut hazards = Vec::new();
+        let run_pieces = async |db: &mut Db, sqls: Vec<String>| -> Result<(Option<String>, crate::locks::Watched), Error> {
+            let mut watched = crate::locks::Watched::default();
             for sql in sqls {
                 let file = Migration { name: "plan".into(), time: String::new(), path: PathBuf::new(), sql };
                 match crate::locks::run_watched(db, &file).await {
-                    Ok(found) => hazards.extend(found),
-                    Err(e) => return Ok((Some(e.message), hazards)),
+                    Ok(found) => {
+                        watched.hazards.extend(found.hazards);
+                        watched.unknown.extend(found.unknown);
+                    }
+                    Err(e) => return Ok((Some(e.message), watched)),
                 }
             }
-            Ok((None, hazards))
+            Ok((None, watched))
         };
         let planned = plan.runnable().cloned().collect::<Vec<_>>().join(";\n");
         let pg_cron = shadows.before(c, &planned).await?;
-        let (mut failed, mut hazards) = run_pieces(shadows.db(c), pieces(&split, &plan)).await?;
+        let (mut failed, mut watched) = run_pieces(shadows.db(c), pieces(&split, &plan)).await?;
         failed = shadows.after(c, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
         // On MySQL each statement is a file of its own: a table an earlier one made has no rows.
         if d == Dialect::Mysql {
             let made = crate::locks::mysql_tables_made(plan.runnable().map(String::as_str));
-            hazards.retain(|h| !made.contains(&h.table.to_lowercase()));
+            watched = watched.without(&made);
         }
         let wanted = match shadows.lines(a).await? {
             Ok(lines) => lines,
@@ -9635,7 +9876,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                     run(shadows.db(c2), &file).await?;
                 }
                 let pg_cron = shadows.before(c2, &planned).await?;
-                (failed, hazards) = run_pieces(shadows.db(c2), pieces(&shape, &plan)).await?;
+                (failed, watched) = run_pieces(shadows.db(c2), pieces(&shape, &plan)).await?;
                 failed = shadows.after(c2, pg_cron, failed.map_or(Ok(()), |e| Err(Error::new(e)))).await?.err().map(|e| e.message);
                 reached = catalog(shadows.db(c2)).await?;
                 let note = match (&shape, commits) {
@@ -9651,10 +9892,10 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
                 }
             }
         }
-        if !hazards.is_empty() && !choices.blocking && failed.is_none() && reached == wanted {
-            return Ok(Err(vec![lock_problem(&hazards, &asked, choices)]));
+        if !watched.hazards.is_empty() && !choices.blocking && failed.is_none() && reached == wanted {
+            return Ok(Err(vec![lock_problem(&watched.hazards, &asked, choices)]));
         }
-        for h in &hazards {
+        for h in watched.hazards.iter().chain(&watched.unknown) {
             notes.push(format!("  {} It {}", paint("yellow", "!"), h.what));
         }
         let split_files = split.as_ref().map(|files| files.len());
@@ -9676,7 +9917,7 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
             None => {
                 let at = plan.statements.iter().rposition(|s| s == crate::diff::COMMIT).map_or(0, |c| c + 1);
                 plan.statements.splice(at..at, std::mem::take(&mut moves));
-                plan_files(&plan, d)
+                plan_files(&plan, if dsql { Dialect::Mysql } else { d })
             }
         };
         for loss in &plan.losses {
@@ -9876,6 +10117,10 @@ async fn schema_as_sql_on(db: &mut Db, opts: &Options, schemas: &[String], shado
             Err(NotOwn::Short(why)) => why,
         }
     };
+    // pg_dump sets what DSQL refuses (standard_conforming_strings), so it reads no DSQL schema.
+    if db.is_dsql() {
+        return Ok(Err(Problem::new("dsql-not-own", "Reylo can't write this Aurora DSQL database's schema as SQL of its own").lines(why).note("pg_dump, which Reylo writes it with elsewhere, can't read an Aurora DSQL database.")));
+    }
     let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
     if let Err(missing) = crate::db::find_pg_dump(version / 10000) {
         return Ok(Err(pg_dump_problem(&missing, why)));
@@ -10445,7 +10690,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             let history = db
                 .rows(&format!(
                     "select format('\"%s\".\"%s\"', replace(n.nspname, '\"', '\"\"'), replace(c.relname, '\"', '\"\"')) as p
-                    from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'S') and {} and not {}",
+                    from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'S', 'v', 'm', 'f') and {} and not {}",
                     crate::catalog::PG_USER_NS,
                     crate::catalog::pg_not_history("c")
                 ))
@@ -10476,8 +10721,9 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                 .rows(&format!(
                     "select format('%s %s', c.relname, tg.tgname) as name, 'TRIGGER' as kind, n.nspname as schema, format('TRIGGER %s ON %s', quote_ident(tg.tgname), quote_ident(c.relname)) as labelled
                        from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace where not tg.tgisinternal and {}
-                     union all select format('%s(%s)', p.proname, pg_get_function_identity_arguments(p.oid)), 'FUNCTION', n.nspname, format('FUNCTION %s(%s)', quote_ident(p.proname), pg_get_function_identity_arguments(p.oid))
-                       from pg_proc p join pg_namespace n on n.oid = p.pronamespace where {}
+                     union all select format('%s(%s)', p.proname, pg_get_function_identity_arguments(p.oid)), k.kind, n.nspname, format('%s %s(%s)', k.kind, quote_ident(p.proname), pg_get_function_identity_arguments(p.oid))
+                       from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                         cross join lateral (select case p.prokind when 'p' then 'PROCEDURE' when 'a' then 'AGGREGATE' else 'FUNCTION' end as kind) k where {}
                      union all select et.evtname, 'EVENT TRIGGER', '-', format('EVENT TRIGGER %s', quote_ident(et.evtname)) from pg_event_trigger et where {}",
                     crate::catalog::pg_tool_trigger("tg"),
                     crate::catalog::pg_tool_function("p"),
@@ -10757,7 +11003,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             }
             // Routines before the views, which may call a function: MySQL resolves what a routine's body
             // names only when it runs, so a routine may come before the views and tables it reads.
-            for r in db.rows("select routine_name as n, routine_type as t from information_schema.routines where routine_schema = database()").await? {
+            for r in db.rows(&format!("select routine_name as n, routine_type as t from information_schema.routines where routine_schema = database() and {}", crate::catalog::mysql_project_routine())).await? {
                 let kind = r.text("t");
                 let row = db.rows(&format!("show create {} `{}`", kind.to_lowercase(), r.text("n"))).await?;
                 let column = if kind == "PROCEDURE" { "Create Procedure" } else { "Create Function" };
@@ -10784,7 +11030,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                 out.push(format!("{};", DEFINER.replace(row.first().map(|x| x.text("SQL Original Statement")).unwrap_or_default(), "")));
             }
             // Recurring events, as the catalog reads them: a one-time event is gone once it fires.
-            for r in db.rows("select event_name as n from information_schema.events where event_schema = database() and event_type <> 'ONE TIME'").await? {
+            for r in db.rows(&format!("select event_name as n from information_schema.events where event_schema = database() and event_type <> 'ONE TIME' and {}", crate::catalog::mysql_project_event())).await? {
                 let row = db.rows(&format!("show create event `{}`", r.text("n"))).await?;
                 out.push(format!("{};", DEFINER.replace(row.first().map(|x| x.text("Create Event")).unwrap_or_default(), "")));
             }
@@ -11042,7 +11288,7 @@ async fn run_to(db: &mut Db, plan: &[String], then: &[String], expect: &[String]
     let expect = &expect[..];
     let statements: Vec<String> = plan.iter().filter(|s| !s.starts_with("--")).map(|s| format!("{};", s.trim_end().trim_end_matches(';'))).chain(then.iter().cloned()).collect();
     let differs = |now: &[String]| describe_diff("this database", now, "the target", expect);
-    if d == Dialect::Mysql || statements.iter().any(|s| runs_alone(s, d)) {
+    if commits_each_statement(db) || statements.iter().any(|s| runs_alone(s, d)) {
         for s in &statements {
             db.script(s).await?;
         }
@@ -11100,7 +11346,8 @@ async fn take_to(db: &mut Db, target: &Target, then: &[String], expect: &[String
     let d = db.dialect();
     let expect = crate::catalog::without_comments(expect);
     let expect = &expect[..];
-    let transactional = d != Dialect::Mysql;
+    // MySQL and Aurora DSQL commit each DDL statement on its own.
+    let transactional = !commits_each_statement(db);
     if d == Dialect::Sqlite {
         db.exec("pragma foreign_keys = off").await?;
     }
@@ -11330,7 +11577,40 @@ fn file_problems(opts: &Options, files: &[Migration], strays: &[String], schema_
 fn replay_problems(opts: &Options, files: &[Migration], schema_sql: Option<&str>, d: Dialect) -> Vec<Problem> {
     let mut problems: Vec<Problem> = files.iter().filter_map(|f| replay_problem(&format!("Migration {}", f.name), &f.sql, d)).collect();
     problems.extend(schema_sql.and_then(|sql| replay_problem(&shown(&opts.schema), sql, d)));
+    if d == Dialect::Postgres && crate::db::names_dsql(&opts.url) {
+        problems.extend(files.iter().flat_map(|f| dsql_problem(&format!("Migration {}", f.name), &f.sql)));
+        problems.extend(schema_sql.map(|sql| dsql_problem(&shown(&opts.schema), sql)).unwrap_or_default());
+    }
     problems
+}
+
+/// The refusals of a file's statements that Aurora DSQL refuses: one for each, with why and what
+/// to write instead.
+#[cfg(feature = "cli")]
+fn dsql_problem(file: &str, sql: &str) -> Vec<Problem> {
+    let mut problems: Vec<Problem> = Vec::new();
+    let mut last = String::new();
+    for r in crate::dsql::refusals(sql) {
+        if r.statement != last {
+            problems.push(Problem::new("dsql-unsupported", format!("{file} holds a statement Aurora DSQL doesn't run")).sql(&r.statement));
+            last = r.statement.clone();
+        }
+        let mut why = r.why.clone();
+        if let Some(c) = why.get_mut(..1) {
+            c.make_ascii_uppercase();
+        }
+        let problem = problems.pop().expect("a problem").note(format!("{why}."));
+        problems.push(match r.instead {
+            Some(instead) => problem.fix("Write instead", &[instead]),
+            None => problem,
+        });
+    }
+    problems
+}
+
+#[cfg(not(feature = "cli"))]
+fn dsql_problem(_file: &str, _sql: &str) -> Vec<Problem> {
+    vec![]
 }
 
 /// The same of what a database ran, for a command that replays its history as it ran: a row whose
@@ -11383,7 +11663,8 @@ async fn dev_on(db: &mut Db, server: &mut Server, swept: usize, opts: &Options, 
     let files = run_order(opts, &files);
     let left = leftovers(db, &history).await?;
     drop_leftovers(db, &left, log).await?;
-    if history.iter().any(|r| !r.applied) {
+    // On Aurora DSQL the check refused any it read, so one here is a deploy's running now, and stays.
+    if history.iter().any(|r| !r.applied) && !db.is_dsql() {
         // A row marked started is a pending migration's: written again when it runs, or is recorded.
         let history = history_table(db).await?;
         db.exec(&format!("delete from {history} where applied_at is null")).await?;
@@ -11873,9 +12154,10 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
     let mut records: Vec<Migration> = Vec::new();
     // The database's catalog as each step leaves it.
     let mut base: Vec<String> = live.to_vec();
+    let (commits, committed_note) = (commits_each_statement(db), commits_each_statement_note(db));
     let refused = |what: &str, lines: Vec<String>, log: Log<'_>| {
         let problem = Problem::new("rewind-incomplete", what.to_string()).lines(lines);
-        let problem = if d == Dialect::Mysql { problem.note("MySQL commits each statement, so it is part of the way there.") } else { problem.note("That step changed nothing.") };
+        let problem = if commits { problem.note(format!("{committed_note}, so it is part of the way there.")) } else { problem.note("That step changed nothing.") };
         print_problems(&[problem.fix("To rebuild this database from the migrations, losing its rows", &["reylo db reset"])], log);
         Ok(1)
     };
@@ -11888,8 +12170,8 @@ async fn dev_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, 
         let quoted = |name: &str| format!("'{}'", name.replace('\'', "''"));
         let history = history_table(db).await?;
         let mut forget: Vec<String> = rewind_rows.iter().map(|r| format!("delete from {history} where name = {};", quoted(&r.name))).collect();
-        if d == Dialect::Mysql {
-            // MySQL commits each statement: the rows go first, so a rewind cut off leaves the
+        if commits_each_statement(db) {
+            // MySQL and Aurora DSQL commit each statement: the rows go first, so a rewind cut off leaves the
             // migrations it undid unrecorded, to run again, never recorded over a schema without them.
             for statement in forget.drain(..) {
                 db.exec(&statement).await?;
@@ -12221,7 +12503,7 @@ async fn db_push_on(db: &mut Db, server: &mut Server, swept: usize, opts: &Optio
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "cli")]
 async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, applied: &[Migration], schema_sql: &str, push: &Push, asked: &Asked, log: Log<'_>) -> Result<i32, Error> {
-    let d = db.dialect();
+    let (commits, committed_note) = (commits_each_statement(db), commits_each_statement_note(db));
     let fail = |m: &str, error: String, log: Log<'_>| {
         let partway = error.contains(COMMITTED);
         let problem = Problem::new("db-push-failed", m.to_string()).note(error.replace(&format!("\n{COMMITTED}"), ""));
@@ -12229,8 +12511,8 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
             print_problems(&[problem.note(COMMITTED)], log);
             return Ok(1);
         }
-        if d == Dialect::Mysql {
-            print_problems(&[problem.note("MySQL commits each statement, so part of the push may be in place.")], log);
+        if commits {
+            print_problems(&[problem.note(format!("{committed_note}, so part of the push may be in place."))], log);
             return Ok(1);
         }
         Ok(refuse(&[problem], log))
@@ -12248,14 +12530,14 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
         let target = read_target(shadows.db(s_lane), Some(schema_sql)).await?;
         let counts = table_rows(db).await?;
         let (renames, plan) = match take_to(db, &target, &[], &wanted, Some((push, asked))).await {
-            Err(e) => return fail(if d == Dialect::Mysql { "reylo db push failed partway" } else { "reylo db push failed" }, e.message, log),
+            Err(e) => return fail(if commits { "reylo db push failed partway" } else { "reylo db push failed" }, e.message, log),
             Ok(Err(Unreached::Refused(problems))) => return Ok(refuse(&problems, log)),
             Ok(Err(Unreached::Differs(now, expect))) => {
                 let problem = Problem::new("db-push-incomplete", format!("Reylo can't fully synchronize this database with {}", shown(&opts.schema))).lines(describe_diff("this database", &now, &shown(&opts.schema), &expect)).fix("Write the change as a migration, finishing by hand what it leaves out", &["reylo migrate new <name>"]);
-                if d != Dialect::Mysql {
+                if !commits {
                     return Ok(refuse(&[problem], log));
                 }
-                print_problems(&[problem.note("MySQL commits each statement, so part of the push may be in place.")], log);
+                print_problems(&[problem.note(format!("{committed_note}, so part of the push may be in place."))], log);
                 return Ok(1);
             }
             Ok(Ok(done)) => done,
@@ -12499,7 +12781,7 @@ mod tests {
         let name = format!("reylo_reads_{}", std::process::id());
         let mut servers = Vec::new();
         if let Ok(url) = std::env::var("REYLO_TEST_PG") {
-            let mut db = Db::Postgres(open_postgres(&url).await.unwrap());
+            let mut db = Db::Postgres(open_postgres(&url).await.unwrap(), false);
             db.exec(&format!("create sequence {name}")).await.unwrap();
             servers.push((db, format!("select nextval('{name}')"), format!("drop sequence {name}")));
         }
