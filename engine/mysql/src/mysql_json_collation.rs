@@ -43,6 +43,8 @@ enum Needs {
 }
 
 struct Column {
+    /// The SELECT whose FROM holds the JSON_TABLE, which a bare `*` of that SELECT reads.
+    select: Option<NodeId>,
     /// The JSON_TABLE's alias, unquoted.
     alias: Option<String>,
     name: String,
@@ -59,7 +61,8 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
     for id in 0..tree.nodes.len() as NodeId {
         if kind(tree, id) == "JsonTable" && !written(tree.node(id).start as usize) {
             let alias = alias(tree, id);
-            json_columns(tree, id, &alias, &mut columns, &mut out);
+            let select = std::iter::successors(Some(id), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "SelectStmt");
+            json_columns(tree, id, select, &alias, &mut columns, &mut out);
         }
     }
     if columns.is_empty() {
@@ -105,7 +108,13 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
                     [q, _, _] => Some(unquote(tree.slice(*q))),
                     _ => None,
                 };
-                if let Some(c) = columns.iter().find(|c| c.needs == Needs::Collation && qualifier.as_deref().is_none_or(|q| c.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(q)))) {
+                // `t.*` reads the table its qualifier names; a bare `*` the tables of its own SELECT.
+                let select = std::iter::successors(Some(id), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "SelectStmt");
+                let reads = |c: &&Column| match qualifier.as_deref() {
+                    Some(q) => c.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(q)),
+                    None => c.select == select,
+                };
+                if let Some(c) = columns.iter().filter(|c| c.needs == Needs::Collation).find(reads) {
                     if !projected(tree, &parents, id, None) {
                         out.push(refuse(&c.name));
                     }
@@ -163,7 +172,7 @@ fn alias(tree: &Tree, json_table: NodeId) -> Option<String> {
 
 /// The columns of a JSON_TABLE's COLUMNS list that leave their collation to the connection, nested
 /// ones included; each ENUM or SET among them is refused where it is defined.
-fn json_columns(tree: &Tree, id: NodeId, alias: &Option<String>, columns: &mut Vec<Column>, out: &mut Vec<Refusal>) {
+fn json_columns(tree: &Tree, id: NodeId, select: Option<NodeId>, alias: &Option<String>, columns: &mut Vec<Column>, out: &mut Vec<Refusal>) {
     for &c in tree.children(id) {
         match kind(tree, c) {
             "JsonTableColumn" => {
@@ -176,12 +185,12 @@ fn json_columns(tree: &Tree, id: NodeId, alias: &Option<String>, columns: &mut V
                             let n = tree.node(c);
                             out.push(Refusal { start: n.start as usize, end: n.end as usize, column: name.clone(), labels: true });
                         }
-                        columns.push(Column { alias: alias.clone(), name, needs });
+                        columns.push(Column { select, alias: alias.clone(), name, needs });
                     }
                 }
-                json_columns(tree, c, alias, columns, out);
+                json_columns(tree, c, select, alias, columns, out);
             }
-            _ => json_columns(tree, c, alias, columns, out),
+            _ => json_columns(tree, c, select, alias, columns, out),
         }
     }
 }
@@ -234,7 +243,7 @@ fn collect_leaves(tree: &Tree, id: NodeId, out: &mut Vec<NodeId>) {
 
 /// Whether the reference at `id` passes the value through as it is: up through nodes that only wrap
 /// it, to a column of the statement's own rows, an assigned value, a JSON constructor's argument or a
-/// null test, or under an explicit COLLATE.
+/// null test, or under an explicit COLLATE or BINARY.
 fn passes_through(tree: &Tree, parents: &[Option<NodeId>], id: NodeId) -> bool {
     let mut cur = id;
     while let Some(p) = parents[cur as usize] {
@@ -243,6 +252,8 @@ fn passes_through(tree: &Tree, parents: &[Option<NodeId>], id: NodeId) -> bool {
             "SimpleExpr" | "BitExpr" | "PredicateExpr" | "BoolPri" | "Expression" if kids.len() == 1 => cur = p,
             // `x IS [NOT] NULL`.
             "BoolPri" if kids.len() == 3 && kind(tree, kids[2]) == "\"NULL\"" && kind(tree, kids[1]) == "IsOrNotOp" => return true,
+            // `BINARY x`: the value is a binary string, which has no collation.
+            "SimpleExpr" if kids.len() == 2 && kind(tree, kids[0]) == "\"BINARY\"" && kids[1] == cur => return true,
             // `x COLLATE name`: the value's collation is the one named.
             "SimpleExpr" if kids.get(1).is_some_and(|&k| kind(tree, k) == "\"COLLATE\"") && kids[0] == cur => return true,
             "Field" => return projected(tree, parents, p, Some(cur)),
@@ -373,6 +384,8 @@ mod tests {
             "select json_object('v', j.v), json_array(j.v, 1), json_arrayagg(j.v), json_objectagg(j.v, j.n) from # j",
             "select j.n from # j where j.v is not null and j.v is null",
             "select j.n from # j where j.v collate utf8mb4_bin = 'a'",
+            "select j.n from # j where binary j.v = binary 'a'",
+            "with x as (select * from u) select x.id, j.n from x, # j",
             "select j.n from # j where j.k = 'a' and j.l = 'a' group by j.k order by j.l",
             "select distinct j.n from # j",
             "select u.v from u join # j on u.id = j.n where u.v = 'a'",
@@ -392,6 +405,7 @@ mod tests {
             "select j.n from # j natural join u",
             "select distinct j.v from # j",
             "select distinct * from # j",
+            "select r.n from (select * from # j) r",
             "select j.v from # j group by j.v",
             "select j.v as x from # j order by x",
             "select j.v from # j order by 1",
@@ -435,6 +449,7 @@ mod tests {
     #[test]
     fn a_name_of_another_table_or_scope_is_not_the_columns() {
         assert_eq!(refused("select u.v from u, # j where u.v = 'a' and j.n = 1"), Vec::<String>::new());
+        assert_eq!(refused("select `J`.`V` from # j where `j`.`v` = 'a'"), ["v"]);
         // An unqualified name may be the column, so it counts.
         assert_eq!(refused("select n from u, # j where v = 'a'"), ["v"]);
     }
