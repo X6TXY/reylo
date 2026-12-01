@@ -250,15 +250,17 @@ pub(crate) fn mysql_breach(code: u16, message: &str) -> Option<Breach> {
         1452 => Some(Breach { kind: Breaks::ForeignKey, name: between("CONSTRAINT `", "` FOREIGN KEY")?, ..Breach::default() }),
         // Duplicate entry 'a' for key 'users.email'
         1062 => {
-            // `Duplicate entry '<value>' for key '<key>'`, where the value may hold any text, these
-            // words and quotes included, and Vitess (PlanetScale's MySQL) adds ` (errno 1062)
-            // (sqlstate 23000) (CallerID: …): Sql: "…"` after the key. The key is the last one whose
-            // closing quote ends the server's message: followed by nothing, a full stop, or that.
+            // `Duplicate entry '<value>' for key '<key>'`, where the value and the key may hold any
+            // text, these words and quotes included, and Vitess (PlanetScale's MySQL) adds ` (errno
+            // 1062) (sqlstate 23000) (CallerID: …): Sql: "…"` after the key. The key runs to the quote
+            // that ends the server's message: the last, or a full stop's, or the one before that.
             let key = message.rmatch_indices(" for key '").find_map(|(at, from)| {
                 let key = &message[at + from.len()..];
-                let end = key.find('\'')?;
-                let rest = &key[end + 1..];
-                (rest.is_empty() || rest == "." || rest.starts_with(" (errno 1062) (sqlstate ")).then(|| key[..end].to_string())
+                let key = match key.strip_suffix("'.").or_else(|| key.strip_suffix('\'')) {
+                    Some(own) => own,
+                    None => &key[..key.rfind("' (errno 1062) (sqlstate ")?],
+                };
+                Some(key.to_string())
             })?;
             let (table, name) = key.rsplit_once('.').map(|(t, n)| (t.to_string(), n.to_string())).unwrap_or((String::new(), key));
             Some(Breach { kind: Breaks::Unique, name, table, ..Breach::default() })
