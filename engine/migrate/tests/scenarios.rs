@@ -2261,7 +2261,7 @@ async fn a_publications_sequences_and_exceptions_are_its_own(mut p: P) {
     let mut said = Vec::new();
     let text = match reylo_migrate::db_introspect(&p.opts(), &["public".to_string()], &mut |l: &str| said.push(l.to_string())).await {
         Ok(Ok(text)) => text,
-        other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+        other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
     };
     assert_eq!(said.first().map(String::as_str), Some("» Reading other too, which a publication names"), "{}", said.join("\n"));
     assert!(text.contains("CREATE PUBLICATION p FOR ALL TABLES EXCEPT (TABLE ONLY other.x, TABLE ONLY public.a), ALL SEQUENCES"), "{text}");
@@ -5520,6 +5520,80 @@ async fn a_mysql_change_that_copies_its_table_is_refused_until_blocking() {
         assert_has!(p.output(), &format!(r"_{name}\.sql\n      ! It {what}"));
         std::fs::remove_file(p.dir.join("migrations").join(format!("20991231000000_{name}.sql"))).unwrap();
     }
+    // A change MySQL makes only under the exclusive lock of a rename or of keys enabled: an InnoDB
+    // table's reads no row, and MyISAM's `enable keys` rebuilds the indexes from every row.
+    let users = table("'ok','happy'", "bigint", " partition by hash (id) partitions 2");
+    p.schema(&users.replace("table users", "table people"));
+    p.file("20991231000000_by_hand_rename.sql", "alter table users rename to people;");
+    p.relock();
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    let said = p.output();
+    assert!(said.contains("_by_hand_rename.sql") && !said.contains("_by_hand_rename.sql\n      !"), "{said}");
+    std::fs::remove_file(p.dir.join("migrations").join("20991231000000_by_hand_rename.sql")).unwrap();
+    let counts = "create table counts (id int not null, v int, primary key (id), key (v)) engine=myisam;";
+    p.schema(&format!("{users}{counts}\n"));
+    p.file("20991230000000_counts.sql", counts);
+    // Rows under a disabled index, which `enable keys` builds again from every row.
+    p.file("20991230000001_counts_off.sql", "alter table counts disable keys;");
+    p.file("20991230000002_counts_rows.sql", "insert into counts values (1, 1), (2, 2);");
+    p.relock();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    let mut tries = vec![("enable", "alter table counts enable keys;".to_string(), "counts", Some("counts")), ("rename_enable", "alter table counts rename to tallies, enable keys;".to_string(), "tallies", Some("counts"))];
+    tries.extend([("disable", "disable keys", "counts"), ("rename_to", "rename to tallies", "tallies"), ("rename_as", "rename as tallies", "tallies"), ("rename", "rename tallies", "tallies"), ("last", "enable keys, disable keys", "counts")].map(|(name, change, after)| (name, format!("alter table counts {change};"), after, None)));
+    // No other engine rebuilds: InnoDB and MEMORY answer that they have nothing to enable.
+    // Nor does MyISAM where its keys are already active.
+    let cache = "create table cache (id int not null, primary key (id)) engine=memory;\ncreate table calm (id int not null, v int, primary key (id), key (v)) engine=myisam;";
+    p.schema(&format!("{users}{counts}\n{cache}\n"));
+    for (n, table) in cache.lines().enumerate() {
+        p.file(&format!("2099123000000{}_cache.sql", n + 3), table);
+    }
+    p.file("20991230000005_calm_rows.sql", "insert into calm values (1, 1), (2, 2);");
+    p.relock();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    tries.extend([("innodb", "alter table users enable keys;".to_string(), "counts", None), ("memory", "alter table cache enable keys;".to_string(), "counts", None), ("active", "alter table calm enable keys;".to_string(), "counts", None), ("active_last", "alter table calm disable keys, enable keys;".to_string(), "counts", None)]);
+    for (name, change, after, warns) in tries {
+        p.schema(&format!("{users}{}\n{cache}\n", counts.replace("table counts", &format!("table {after}"))));
+        let file = format!("20991231000000_by_hand_{name}.sql");
+        p.file(&file, &change);
+        p.relock();
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{name}: {}", p.peek());
+        let said = p.output();
+        assert!(said.contains(&file), "{name}: {said}");
+        match warns {
+            Some(table) => assert!(said.contains(&format!("{file}\n      ! It blocks reads and writes to {table} while it reads every row")), "{name}: {said}"),
+            None => assert!(!said.contains(&format!("{file}\n      !")), "{name}: {said}"),
+        }
+        std::fs::remove_file(p.dir.join("migrations").join(&file)).unwrap();
+    }
+}
+
+/// A change under `lock tables` that MySQL can't make instantly for InnoDB's limits on a row's fields
+/// (4158) and size (4157) rebuilds the table, so the dry run says what it blocks.
+#[tokio::test(flavor = "current_thread")]
+async fn a_mysql_change_past_the_instant_limits_blocks_under_lock_tables() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    let fields = |drop: &str, add: &str| format!("create table wide (id int not null, {}{add}, primary key (id));\n", (1..1017).map(|n| format!("c{n} int")).filter(|c| *c != format!("{drop} int")).collect::<Vec<_>>().join(", "));
+    let row = |last: &str| format!("create table big (id int not null, {}, {last} char(250), primary key (id)) default character set latin1;\n", (0..30).map(|n| format!("c{n} char(255)")).collect::<Vec<_>>().join(", "));
+    let base = [fields("", ""), row("d")].concat();
+    p.schema(&base);
+    for (n, table) in [fields("", ""), row("d")].iter().enumerate() {
+        p.file(&format!("2026010100000{n}_base.sql"), table);
+    }
+    p.relock();
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    for (table, change, schema) in [("wide", "add column x int, drop column c5", [fields("c5", ", x int"), row("d")].concat()), ("big", "add column e char(250), drop column d", [fields("", ""), row("e")].concat())] {
+        let file = format!("20991231000000_{table}.sql");
+        p.schema(&schema);
+        p.file(&file, &format!("lock tables {table} write;\nalter table {table} {change};\nunlock tables;"));
+        p.relock();
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{table}: {}", p.peek());
+        let said = p.output();
+        assert!(said.contains(&format!("! It blocks reads and writes to {table} while it reads every row")), "{table}: {said}");
+        std::fs::remove_file(p.dir.join("migrations").join(&file)).unwrap();
+    }
 }
 
 mod adversarial {
@@ -6177,14 +6251,14 @@ mod adversarial {
         p.exec("create table users (id int primary key)").await;
         let opts = p.opts();
         let e = reylo_migrate::init(&opts, &[], &mut |_: &str| {}).await.expect_err("no shadow database can be made");
-        assert_has!(e.0, "shadow_url");
+        assert_has!(e.message, "shadow_url");
         assert!(!p.dir.join("schema.sql").exists(), "init left schema.sql");
         assert!(!p.dir.join(reylo_migrate::lock::LOCK).exists(), "init left the lock");
         assert!(p.files().is_empty(), "init left {:?}", p.files());
         let mut said = Vec::new();
         let text = match reylo_migrate::db_introspect(&opts, &[], &mut |l: &str| said.push(l.to_string())).await {
             Ok(Ok(text)) => text,
-            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
         };
         assert_has!(text, "(?i)create table");
         assert_has!(said.join("\n"), r"^» Printing (pg_dump's output|the database's own dump), not Reylo's own SQL\n  No shadow database can be made to check Reylo's own SQL for it: [\s\S]+shadow_url[\s\S]*$");
@@ -6199,7 +6273,7 @@ mod adversarial {
         p.schema("create table users (id int primary key);");
         p.file("20261027100000_users.sql", "create table users (id int primary key);");
         let e = reylo_migrate::dry_run(&opts, &mut |_: &str| {}).await.expect_err("no shadow database can be made");
-        assert_has!(e.0, "shadow_url");
+        assert_has!(e.message, "shadow_url");
     }
 
     /// Where no shadow can be made, the schema is the dump, which makes each extension's schema before
@@ -6285,7 +6359,7 @@ mod adversarial {
         let mut said = Vec::new();
         let text = match reylo_migrate::db_introspect(&p.opts(), &["public".to_string()], &mut |l: &str| said.push(l.to_string())).await {
             Ok(Ok(text)) => text,
-            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
         };
         assert_eq!(said.join("\n"), "» Reading billing too, which public refers to");
         assert_has!(text.clone(), r"create table billing\.invoices \(");
@@ -6510,7 +6584,7 @@ mod adversarial {
         let mut said = Vec::new();
         let text = match reylo_migrate::db_introspect(&p.opts(), &public, &mut |l: &str| said.push(l.to_string())).await {
             Ok(Ok(text)) => text,
-            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.0), said.join("\n")),
+            other => panic!("introspect: {:?}\n{}", other.map_err(|e| e.message), said.join("\n")),
         };
         assert!(text.contains("CREATE TABLE public.users") && !text.contains("scratch") && !text.contains("empty"), "{text}");
     }
@@ -6545,7 +6619,7 @@ mod adversarial {
         let opts = p.opts();
         let mut out = Vec::new();
         let result = reylo_migrate::deploy(&opts, &mut |l: &str| out.push(l.to_string())).await;
-        let said = format!("{}\n{}", out.join("\n"), result.as_ref().err().map(|e| e.0.clone()).unwrap_or_default());
+        let said = format!("{}\n{}", out.join("\n"), result.as_ref().err().map(|e| e.message.clone()).unwrap_or_default());
         assert!(!matches!(result, Ok(0)), "{said}");
         // Postgres 19 moves "No function matches …" into a detail of its own, and both end the hint the same way.
         assert_has!(said, r"function lower\(integer\) does not exist\b.*You might need to add explicit type casts");
@@ -9710,7 +9784,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         // A second table, as an earlier version left it: each holds a migration the other lacks, and
         // one a run the other finished.
         p.exec("create table private.__reylo_migrations (like public.__reylo_migrations including all); insert into private.__reylo_migrations select * from public.__reylo_migrations; delete from public.__reylo_migrations where name like '%readers.sql'; update private.__reylo_migrations set applied_at = null where name like '%notes.sql'").await;
-        let refused = reylo_migrate::status(&p.opts(), &mut |_: &str| {}).await.unwrap_err().0;
+        let refused = reylo_migrate::status(&p.opts(), &mut |_: &str| {}).await.unwrap_err().message;
         assert_has!(refused.clone(), r"This database holds 2 of Reylo's history tables");
         assert_has!(refused.clone(), r"In public\.__reylo_migrations, 1 migration ran, at [^\n,]+\n");
         assert_has!(refused.clone(), r"In private\.__reylo_migrations, 1 migration ran, at [^\n]+, and 1 started");
@@ -10460,7 +10534,7 @@ async fn a_turso_connection_left_idle_opens_again_outside_a_transaction() {
     assert_eq!(idle.rows("pragma foreign_keys").await.unwrap()[0].text("foreign_keys"), "0", "the new stream keeps the connection's pragmas");
     assert_eq!(idle.rows("select count(*) as n from t").await.unwrap()[0].text("n"), "0");
     let e = open.exec("commit").await.unwrap_err();
-    assert!(e.0.contains("idle too long"), "{e}");
+    assert!(e.message.contains("idle too long"), "{e}");
     assert_eq!(idle.rows("select count(*) as n from t").await.unwrap()[0].text("n"), "0", "the transaction was rolled back");
 }
 

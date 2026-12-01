@@ -924,11 +924,18 @@ pub struct Hazard {
 /// before it ran, blocks writes to it while it reads every row. That is MySQL's own answer: the
 /// statement runs first with `lock=none`, which MySQL refuses where the change can't let writes
 /// through (a column's type changed, which copies the table, a table partitioned anew, partitions
-/// reorganized), and otherwise makes as it is. A file that holds its changes under `lock tables`
+/// reorganized), and otherwise makes as it is. Refused, it runs with `lock=shared`, which MySQL takes
+/// wherever it copies or reads the table, so the change blocks writes while it does. Where MySQL
+/// refuses that too, the change takes the exclusive lock of a rename or of keys enabled or disabled,
+/// which reads no row, but for `enable keys` on a MyISAM table whose keys are disabled, which rebuilds
+/// them from every row while it blocks reads and writes. MySQL answers those alike, so
+/// the table's keys and the statement's own clauses tell them apart ([`rebuilds_keys`]). A file that holds its changes under `lock tables`
 /// blocks reads and writes for as long as each runs, however MySQL makes it: each is tried with
 /// `algorithm=instant` on an empty copy of its table, which MySQL answers as it would the table,
 /// and one it can't make by changing the definition alone (it rebuilds or reads the table) blocks.
-/// The file then runs as written.
+/// The file then runs as written. A try is refused by MySQL's number for a change it can't make with
+/// that algorithm or lock (`MYSQL_ONLINE_REFUSED`); one that fails for another reason, its own or the
+/// copy's, says nothing of how the statement runs.
 async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error> {
     let statements = crate::sql::split_statements(&m.sql, Dialect::Mysql);
     let there = mysql_tables(db).await?;
@@ -945,7 +952,7 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
             // Where no copy can be made to try it on, it is taken to block.
             let refused = match db.exec(&format!("create table {copy} like `{}`", table.replace('`', "``"))).await {
                 Ok(()) => {
-                    let refused = matches!(db.script(&tried).await, Err(e) if e.0.contains("ALGORITHM=INSTANT is not supported"));
+                    let refused = matches!(db.script(&tried).await, Err(e) if online_refused(&e));
                     db.exec(&format!("drop table {copy}")).await?;
                     refused
                 }
@@ -962,31 +969,74 @@ async fn mysql_watched(db: &mut Db, m: &Migration) -> Result<Vec<Hazard>, Error>
         [one] if crate::sql::alters_table(one) => with_option(&one.text, None, "lock=none"),
         _ => None,
     };
-    let Some((table, tried)) = tried.filter(|(table, _)| there.contains(&table.to_lowercase())) else {
+    let Some((table, _)) = tried.filter(|(table, _)| there.contains(&table.to_lowercase())) else {
         run(db, m).await?;
         return Ok(vec![]);
     };
     let written = &statements[0].text;
     // A statement that names its own lock takes the last it names: a lock that blocks writes is
-    // the author's, said as it is; `lock=default` is tried as `lock=none` in its place.
-    let tried = match named_lock(written) {
+    // the author's, said as it is, and so is `lock=none`, which runs as written; `lock=default` is
+    // tried with each lock in its place.
+    let named = named_lock(written);
+    match &named {
         Some((lock, ..)) if lock == "SHARED" || lock == "EXCLUSIVE" => {
             run(db, m).await?;
             return Ok(vec![Hazard { what: mysql_hazard(written, &table, lock == "EXCLUSIVE"), table }]);
         }
-        Some((lock, start, end)) if lock == "DEFAULT" => format!("{}none{}", &written[..start], &written[end..]),
-        Some(_) => written.clone(),
-        None => tried,
+        Some((lock, ..)) if lock != "DEFAULT" => return run(db, m).await.map(|()| vec![]),
+        _ => {}
+    }
+    let with_lock = |lock: &str| match &named {
+        Some((_, start, end)) => format!("{}{lock}{}", &written[..*start], &written[*end..]),
+        None => with_option(written, None, &format!("lock={lock}")).map_or_else(|| written.clone(), |(_, tried)| tried),
     };
-    match db.script(&tried).await {
-        Ok(()) => Ok(vec![]),
-        Err(e) if e.0.contains("LOCK=NONE is not supported") => {
-            run(db, m).await?;
-            Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }])
-        }
+    match db.script(&with_lock("none")).await {
+        Ok(()) => return Ok(vec![]),
+        Err(e) if online_refused(&e) => {}
         // A statement that fails for its own reasons fails the same way as written.
+        Err(_) => return run(db, m).await.map(|()| vec![]),
+    }
+    match db.script(&with_lock("shared")).await {
+        Ok(()) => Ok(vec![Hazard { what: mysql_hazard(written, &table, false), table }]),
+        Err(e) if online_refused(&e) => {
+            let rebuilds = rebuilds_keys(db, &table, written).await?;
+            run(db, m).await?;
+            Ok(if !rebuilds { vec![] } else { vec![Hazard { what: mysql_hazard(written, &table, true), table }] })
+        }
         Err(_) => run(db, m).await.map(|()| vec![]),
     }
+}
+
+/// Whether an `alter table` enables the keys of a table that has disabled ones, which MySQL then rebuilds
+/// from every row: with every key active it has nothing to do, and only MyISAM can disable one. Asked as
+/// the statement is about to run, of the keys as they then are.
+async fn rebuilds_keys(db: &mut Db, table: &str, statement: &str) -> Result<bool, Error> {
+    // The table as the server resolves the name, by its own rules for a name's case; the name as
+    // hex, which every `sql_mode` reads alike, compared by the column's own collation.
+    let hex: String = table.bytes().map(|b| format!("{b:02x}")).collect();
+    let rows = db.rows(&format!("select @@session.sql_mode as m, version() as v, (select count(*) from information_schema.statistics s where s.table_schema = t.table_schema and s.table_name = t.table_name and s.comment = 'disabled') as d from information_schema.tables t where table_schema = database() and table_name = _utf8mb4 x'{hex}'")).await?;
+    let Some(r) = rows.first() else { return Ok(false) };
+    let mode = |name: &str| r.text("m").split(',').any(|m| m == name);
+    let mut version = r.text("v").split(|c: char| !c.is_ascii_digit()).map(|n| n.parse().unwrap_or(0));
+    let version = version.next().unwrap_or(0) * 10000 + version.next().unwrap_or(0) * 100 + version.next().unwrap_or(0);
+    let options = syntax::mysql::Options { backslash_escapes: !mode("NO_BACKSLASH_ESCAPES"), ansi_quotes: mode("ANSI_QUOTES"), version, ..Default::default() };
+    Ok(r.text("d") != "0" && switches_keys(statement, options) == Some(true))
+}
+
+/// Whether an `alter table` enables keys or disables them, by the last of its clauses that does either,
+/// which MySQL takes, as its grammar reads it. None where it does neither, or is not read.
+fn switches_keys(statement: &str, options: syntax::mysql::Options) -> Option<bool> {
+    let tree = syntax::mysql::parse_tree_with(statement, options);
+    let keys = |id: &u32| match tree.leaves_of(*id).map(|leaf| tree.slice(leaf).to_ascii_uppercase()).collect::<Vec<_>>().as_slice() {
+        [switch, keys] if keys == "KEYS" && (switch == "ENABLE" || switch == "DISABLE") && syntax::mysql::kind_name(tree.node(*id).kind) == "AlterTableSpec" => Some((tree.node(*id).start, switch == "ENABLE")),
+        _ => None,
+    };
+    (0..tree.nodes.len() as u32).filter(|_| tree.errors.is_empty()).filter_map(|id| keys(&id)).max().map(|(_, enables)| enables)
+}
+
+/// Whether MySQL refused an `alter table` for the algorithm or the lock it names.
+fn online_refused(e: &Error) -> bool {
+    e.code.as_deref().and_then(|code| code.parse().ok()).is_some_and(|n: u16| reylo_engine::server_errors::MYSQL_ONLINE_REFUSED.iter().any(|&(refused, _)| refused == n))
 }
 
 /// The last `lock` clause an `alter table` names itself, uppercase, and where its value is written.
@@ -1624,6 +1674,15 @@ mod tests {
 
     #[test]
     fn asks_mysql_to_change_a_table_letting_writes_through() {
+        let options = syntax::mysql::Options::default();
+        for enables in ["alter table t enable keys", "alter table `t` rename to u, enable keys", "ALTER TABLE t ENABLE /* x */ KEYS, rename as u", "alter table t /*!50000 enable keys */", "alter table t disable keys, enable keys"] {
+            assert_eq!(switches_keys(enables, options), Some(true), "{enables}");
+        }
+        for not in ["alter table t disable keys", "alter table t enable keys, disable keys", "alter table t rename to u", "alter table t rename as u", "alter table t rename u", "alter table t rename to `enable keys`", "alter table t comment 'enable keys'", "alter table t add column enable int, add index `keys` (enable)", "alter table t /*!90000 enable keys, */ rename to u", "alter table t no such clause, enable keys", "alter table t rename to \"u\""] {
+            assert_ne!(switches_keys(not, options), Some(true), "{not}");
+        }
+        assert_eq!(Some(true), switches_keys("alter table t /*!90000 enable keys, */ rename to u", syntax::mysql::Options { version: 90001, ..options }));
+        assert_eq!(Some(true), switches_keys("alter table t rename to \"u\", enable keys", syntax::mysql::Options { ansi_quotes: true, ..options }));
         let tried = |s: &str| with_option(s, None, "lock=none").map(|(t, s)| format!("{t}: {s}"));
         assert_eq!(tried("alter table people modify column mood enum('ok') not null").as_deref(), Some("people: alter table people lock=none, modify column mood enum('ok') not null"));
         assert_eq!(tried("alter table readings\n  modify column level tinyint,\n  modify column code varchar(3)").as_deref(), Some("readings: alter table readings\n  lock=none, modify column level tinyint,\n  modify column code varchar(3)"));
