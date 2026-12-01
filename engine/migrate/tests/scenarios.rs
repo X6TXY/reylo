@@ -5603,9 +5603,9 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     let Some(mut p) = P::new(Dialect::Mysql).await else { return };
     let plain = |name: &str, columns: &str| format!("create table {name} (id int not null, {columns}, primary key (id));\n");
     let keyed = |name: &str| format!("create table {name} (id int not null, v int, primary key (id), key (v)) engine=myisam;\n");
-    let base = [plain("users", "v int"), plain("posts", "v int"), keyed("counts"), keyed("calm"), "create table parts (id int not null, primary key (id)) partition by range (id) (partition p0 values less than (10));\n".to_string()];
+    let base = [plain("users", "v int"), plain("posts", "v int"), keyed("counts"), keyed("calm"), "create table parts (id int not null, v int, primary key (id), key pv (v)) partition by range (id) (partition p0 values less than (10));\n".to_string()];
     let checked = |name: &str, engine: &str| format!("create table {name} (id int not null, v int, primary key (id), constraint {name}_v check (v < 100)) engine={engine};\n");
-    let base = [&base[..], &[checked("kept", "innodb"), checked("copied", "myisam"), plain("pairs", "a int, b bigint"), "create table indexed (id int not null, v int, w int, primary key (id), key iv (v));\n".to_string(), "create table child (id int not null, p int, primary key (id), key child_p (p), constraint child_f foreign key (p) references posts (id));\n".to_string()]].concat();
+    let base = [&base[..], &[checked("kept", "innodb"), checked("copied", "myisam"), plain("pairs", "a int, b bigint"), "create table indexed (id int not null, v int, w int, primary key (id), key iv (v));\n".to_string(), "create table bare (id int not null, v int, w int, key bv (v));\n".to_string(), "create table child (id int not null, p int, primary key (id), key child_p (p), constraint child_f foreign key (p) references posts (id));\n".to_string()]].concat();
     p.schema(&base.concat());
     for (n, table) in base.iter().enumerate() {
         p.file(&format!("202601010000{n:02}_base.sql"), table);
@@ -5686,6 +5686,17 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     for (change, columns, says) in [("drop index iv, drop column w", "v int", Some(format!("{rebuilt} / drops indexed.w, which holds no value on this database"))), ("drop index iv, add index iv (v, w)", "v int, w int, key iv (v, w)", Some(rebuilt.to_string())), ("drop index iv, rename column w to x", "v int, x int", None)] {
         tries.push(("indexed".into(), change.into(), indexed(columns), says));
     }
+    // An index dropped in one statement and added again in the next, which builds it from every row.
+    tries.push(("indexed".into(), "drop index iv;\nalter table indexed add index iv (v, w)".into(), indexed("v int, w int, key iv (v, w)"), Some(rebuilt.to_string())));
+    // On a partitioned table: a column's default beside an index's change reads no row, a column's new
+    // type copies every row.
+    let parted = |columns: &str, keys: &str| base.concat().replace("create table parts (id int not null, v int, primary key (id), key pv (v))", &format!("create table parts (id int not null, {columns}primary key (id){keys})"));
+    tries.push(("parts".into(), "drop index pv, alter column v set default 5".into(), parted("v int default 5, ", ""), None));
+    tries.push(("parts".into(), "drop index pv, modify column v bigint".into(), parted("v bigint, ", ""), Some(format!("rewrites parts, copying every row while it blocks reads and writes to it"))));
+    // On a table without a primary key of its own: an index dropped that isn't the table's, and one added.
+    let bare = |keys: &str| base.concat().replace("create table bare (id int not null, v int, w int, key bv (v));", &format!("create table bare (id int not null, v int, w int{keys});"));
+    tries.push(("bare".into(), "drop index bv".into(), bare(""), None));
+    tries.push(("bare".into(), "drop index bv, add index bv (v, w)".into(), bare(", key bv (v, w)"), Some(format!("blocks reads and writes to bare while it reads every row"))));
     // A trigger leaves its table as it was.
     let trigger = "create trigger users_touch before insert on users for each row set new.v = 1;";
     tries.push(("users".into(), format!("lock tables users write;\n{trigger}\nalter table users add column n int;\nunlock tables;"), format!("{}{}{trigger}\n", plain("users", "v int, n int"), base[1..].concat()), None));
@@ -5800,7 +5811,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     p.output();
     // Without a primary key of its own, an InnoDB table's first unique index on columns never null is
-    // its own: dropped, MySQL copies the table, so what is dropped is said to be uncertain.
+    // its own: dropped, MySQL copies the table, which `new` refuses until `--blocking`.
     let keyless = |unique: &str, v: u8| format!("{}{}create table loose (id int not null, v int{unique}) engine=innodb;\ncreate trigger loose_touch before update on loose for each row set new.v = {v};\n", base.concat().replace(of_copied, ""), touch(2));
     p.schema(&keyless(", unique key loose_id (id)", 1));
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "loose", &Default::default(), log).await).await, 0, "{}", p.peek());
@@ -5808,8 +5819,9 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     p.exec("insert into loose values (1, 1), (2, 2)").await;
     p.schema(&keyless("", 2));
     p.output();
-    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "unkey", &Default::default(), log).await).await, 0, "{}", p.peek());
-    assert!(p.output().contains(&format!("! It {}", untried.replace("users", "loose"))));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "unkey", &Default::default(), log).await).await, 1, "{}", p.peek());
+    assert!(p.output().contains("✗ This migration blocks reads and writes to loose while it reads every row"));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "unkey", &blocking, log).await).await, 0, "{}", p.peek());
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     p.output();
     // On an InnoDB table: a check enforced again reads every row, one that isn't reads none, and nor do
