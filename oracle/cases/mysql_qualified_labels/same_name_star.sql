@@ -1,0 +1,1 @@
+select reylo_oracle_labels_app.items.* from reylo_oracle_labels_app.items join reylo_oracle_mysql_qualified_labels.items on reylo_oracle_labels_app.items.id = reylo_oracle_mysql_qualified_labels.items.id

@@ -1,0 +1,1 @@
+select reylo_oracle_labels_app.items.*, reylo_oracle_mysql_qualified_labels.items.kind as own_kind, reylo_oracle_mysql_qualified_labels.items.tags as own_tags from reylo_oracle_labels_app.items join reylo_oracle_mysql_qualified_labels.items on reylo_oracle_labels_app.items.id = reylo_oracle_mysql_qualified_labels.items.id

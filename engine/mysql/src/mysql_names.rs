@@ -26,14 +26,6 @@ impl<'a> TableName<'a> {
             _ => None,
         }
     }
-
-    /// Whether a qualifier that names this schema (`app.users.role`) reaches a FROM item that names the table so (`schema`): the same schema spelled alike, or one named without it, which a server that took the reference reads as the current schema's.
-    pub(crate) fn schema_reaches(&self, schema: Option<&str>) -> bool {
-        match (self.schema, schema) {
-            (None, _) | (Some(_), None) => true,
-            (Some(a), Some(b)) => a == b,
-        }
-    }
 }
 
 /// A column reference, as the table that qualifies it, with that table's schema where it gives one, and the column's name: `role`, `u.role`, `app.users.role`. `None` for anything else.

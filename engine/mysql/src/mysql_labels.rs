@@ -297,16 +297,11 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
     };
     let items = items(q, select);
     let candidates: Vec<&(String, Item)> = match &qualifier {
-        Some(qualifier) => match crate::mysql_names::item(items.iter().map(|(n, _)| n.as_str()), qualifier.table) {
-            // A reference that names the schema reaches only a table named so, under no alias.
-            Some(i) if qualifier.schema.is_some() => match &items[i].1 {
-                Item::Table { schema, aliased: false, .. } if qualifier.schema_reaches(schema.as_deref()) => vec![&items[i]],
-                _ => return Some(None),
-            },
+        Some(qualifier) => match named(&items, qualifier) {
             Some(i) => vec![&items[i]],
             None => return Some(None),
         },
-        None => items.iter().collect(),
+        None => from_origin(&items, &column),
     };
     let mut found = Vec::new();
     let mut pending = false;
@@ -337,6 +332,36 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
     } else {
         Some(Labels::of_all(found))
     }
+}
+
+/// The one FROM item a qualifier names, under the server's case rules, or `None` where it may name none or several. One that names the schema (`a.items`, `a.items.kind`) reaches only a table named so, or one named alone, which a server that took the reference reads as the current schema's, and never an alias: `a.items` beside `b.items` is the first.
+fn named(items: &[(String, Item)], qualifier: &TableName<'_>) -> Option<usize> {
+    let Some(schema) = qualifier.schema else { return crate::mysql_names::item(items.iter().map(|(n, _)| n.as_str()), qualifier.table) };
+    let mut matched = items.iter().enumerate().filter(|(_, (_, item))| match item {
+        Item::Table { schema: written, table, aliased: false } => crate::mysql_names::may_match(table, qualifier.table) && written.as_deref().is_none_or(|w| crate::mysql_names::may_match(w, schema)),
+        _ => false,
+    });
+    match (matched.next(), matched.next()) {
+        (Some((i, _)), None) => Some(i),
+        _ => None,
+    }
+}
+
+/// The FROM items an unqualified column may come from. Where the server names the table and schema a result column is read from, and a base table of the FROM is that one, the column is that table's and no other's, as behind `a.items.*, b.items.kind AS b_kind`: the tables the origin names, beside the derived tables and WITH queries, whose origin names the table beneath them. Else every item.
+fn from_origin<'i>(items: &'i [(String, Item)], column: &MysqlColumn) -> Vec<&'i (String, Item)> {
+    let Some(origin) = column.org_table.as_deref().filter(|t| !t.is_empty()) else { return items.iter().collect() };
+    let schema = column.schema.as_deref().filter(|s| !s.is_empty());
+    let reaches = |item: &Item| match item {
+        Item::Table { schema: written, table, .. } => crate::mysql_names::may_match(table, origin) && match (written.as_deref(), schema) {
+            (Some(w), Some(s)) => crate::mysql_names::may_match(w, s),
+            _ => true,
+        },
+        _ => false,
+    };
+    if !items.iter().any(|(_, item)| reaches(item)) {
+        return items.iter().collect();
+    }
+    items.iter().filter(|(_, item)| reaches(item) || !matches!(item, Item::Table { .. })).collect()
 }
 
 /// Where a derived table's or a WITH query's query has the column `name`: by its column list, or
@@ -454,6 +479,26 @@ mod tests {
         assert_eq!(labelled(257, "enum('ready','done')").as_deref(), Some("enum('ready' | 'done')"));
         assert_eq!(labelled(1, "varchar(25)"), None);
         assert_eq!(labelled(257, "enum('other','idle')").as_deref(), Some("enum('other' | 'idle' | 'ready' | 'done')"));
+    }
+
+    #[test]
+    fn a_qualifier_names_one_from_item_under_either_case_rule() {
+        let named_in = |sql: &str| {
+            let Some(syntax::mysql::ast::Statement::Query(q)) = crate::mysql::parse_default(sql).unwrap().pop() else { panic!("{sql}") };
+            let SetExpr::Select(select) = q.body.as_ref() else { panic!("{sql}") };
+            let Some(SelectItem::UnnamedExpr(e)) = select.projection.first() else { panic!("{sql}") };
+            let (Some(qualifier), _) = column_reference(e).unwrap() else { panic!("{sql}") };
+            named(&items(&q, select), &qualifier)
+        };
+        // The schema picks one of two tables of one name.
+        assert_eq!(named_in("select b.items.kind from a.items join b.items on true"), Some(1));
+        assert_eq!(named_in("select items.kind from a.items join b.items on true"), None);
+        // A schema in another case is the same schema where the server folds names; two that differ in case alone may be one schema, so neither is taken.
+        assert_eq!(named_in("select A.items.kind from a.items"), Some(0));
+        assert_eq!(named_in("select a.items.kind from a.items join A.items on true"), None);
+        // A table named alone is the current schema's, which a reference that names a schema may mean; an alias never is.
+        assert_eq!(named_in("select app.items.kind from items"), Some(0));
+        assert_eq!(named_in("select app.items.kind from app.items i"), None);
     }
 
     #[test]
