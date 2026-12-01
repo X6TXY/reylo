@@ -5605,10 +5605,10 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     let keyed = |name: &str| format!("create table {name} (id int not null, v int, primary key (id), key (v)) engine=myisam;\n");
     let base = [plain("users", "v int"), plain("posts", "v int"), keyed("counts"), keyed("calm"), "create table parts (id int not null, primary key (id)) partition by range (id) (partition p0 values less than (10));\n".to_string()];
     let checked = |name: &str, engine: &str| format!("create table {name} (id int not null, v int, primary key (id), constraint {name}_v check (v < 100)) engine={engine};\n");
-    let base = [&base[..], &[checked("kept", "innodb"), checked("copied", "myisam"), plain("pairs", "a int, b bigint"), "create table child (id int not null, p int, primary key (id), key child_p (p), constraint child_f foreign key (p) references posts (id));\n".to_string()]].concat();
+    let base = [&base[..], &[checked("kept", "innodb"), checked("copied", "myisam"), plain("pairs", "a int, b bigint"), "create table indexed (id int not null, v int, w int, primary key (id), key iv (v));\n".to_string(), "create table child (id int not null, p int, primary key (id), key child_p (p), constraint child_f foreign key (p) references posts (id));\n".to_string()]].concat();
     p.schema(&base.concat());
     for (n, table) in base.iter().enumerate() {
-        p.file(&format!("2026010100000{n}_base.sql"), table);
+        p.file(&format!("202601010000{n:02}_base.sql"), table);
     }
     // Rows under a disabled index, which `enable keys` builds again from every row.
     p.file("20260101000105_off.sql", "alter table counts disable keys;");
@@ -5679,6 +5679,13 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     made_again.push(("counts", "add column n int;\nalter table counts add column m int", counts_as(keyed("counts").replace("v int,", "v int, n int, m int,")), [blocks("counts"), blocks("counts")]));
     tries.push(("users".into(), "modify column v bigint;\nalter table users rename to people".into(), plain("people", "v bigint") + &base[1..].concat(), Some(rewrites.into())));
     tries.push(("users".into(), "lock tables calm write, users write;\nrename table calm to still;\nalter table users modify column v bigint;\nunlock tables;".into(), base.concat().replace("table calm", "table still").replace("table users (id int not null, v int", "table users (id int not null, v bigint"), Some(rewrites.into())));
+    // Beside an index's change, the rest is made in place, which rebuilds the table for a column dropped
+    // and reads every row for an index added, and does neither for a column renamed.
+    let indexed = |columns: &str| base.concat().replace("create table indexed (id int not null, v int, w int, primary key (id), key iv (v));", &format!("create table indexed (id int not null, {columns}, primary key (id));"));
+    let rebuilt = "blocks reads and writes to indexed while it reads every row";
+    for (change, columns, says) in [("drop index iv, drop column w", "v int", Some(format!("{rebuilt} / drops indexed.w, which holds no value on this database"))), ("drop index iv, add index iv (v, w)", "v int, w int, key iv (v, w)", Some(rebuilt.to_string())), ("drop index iv, rename column w to x", "v int, x int", None)] {
+        tries.push(("indexed".into(), change.into(), indexed(columns), says));
+    }
     // A trigger leaves its table as it was.
     let trigger = "create trigger users_touch before insert on users for each row set new.v = 1;";
     tries.push(("users".into(), format!("lock tables users write;\n{trigger}\nalter table users add column n int;\nunlock tables;"), format!("{}{}{trigger}\n", plain("users", "v int, n int"), base[1..].concat()), None));

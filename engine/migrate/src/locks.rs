@@ -1076,11 +1076,23 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
                     let answer = match db.script(&t.instant).await {
                         Ok(()) => (!t.in_place).then_some(false),
                         Err(e) if online_refused(&e) => match &t.own {
-                            Some(in_place) => match db.script(in_place).await {
-                                Err(e) if online_refused(&e) => copies.then_some(true),
-                                Ok(()) => t.rebuilds.then_some(true),
-                                Err(_) => None,
-                            },
+                            Some(in_place) => {
+                                let before = table_id(db, &copy).await;
+                                match db.script(in_place).await {
+                                    Err(e) if online_refused(&e) => copies.then_some(true),
+                                    Ok(()) => match t.beside {
+                                        None => None,
+                                        Some(true) => Some(true),
+                                        // A table InnoDB rebuilds in place is a new one, with an id of its
+                                        // own; where the ids can't be read, it is taken to read every row.
+                                        Some(false) => match (before, table_id(db, &copy).await) {
+                                            (Some(before), Some(after)) => Some(before != after),
+                                            _ => Some(true),
+                                        },
+                                    },
+                                    Err(_) => None,
+                                }
+                            }
                             None => Some(true),
                         },
                         // The copy has none of the table's foreign keys, nor what an earlier statement made.
@@ -1160,6 +1172,13 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
     Ok(found)
 }
 
+/// The id InnoDB gives `table` of the database, which a rebuild changes; None where it can't be read, as
+/// without the PROCESS privilege.
+async fn table_id(db: &mut Db, table: &str) -> Option<String> {
+    let rows = db.rows(&format!("select cast(table_id as char) as id from information_schema.innodb_tables where name = concat(database(), '/', '{table}')")).await.ok()?;
+    rows.first().map(|r| r.text("id").to_string())
+}
+
 /// Makes an empty copy of `table` named `copy`.
 fn copy_of(copy: &str, table: &str) -> String {
     format!("create table {copy} like `{}`", table.replace('`', "``"))
@@ -1222,8 +1241,9 @@ struct Try {
     /// Whether it asks for `algorithm=inplace` and adds or drops what MySQL then rebuilds the table
     /// for, though it would have made the change instantly.
     in_place: bool,
-    /// Whether MySQL rebuilds the table where it makes the change in place.
-    rebuilds: bool,
+    /// Where an index's change sits beside the rest, which MySQL then makes in place: whether it builds
+    /// an index from every row, else whether it rebuilds the table is read from the copy.
+    beside: Option<bool>,
     /// With `algorithm=inplace`, where it names its own algorithm or lock, or its table in double
     /// quotes, or an index's change sits beside the rest: refused that as well, MySQL copies the table,
     /// and else the change may read no row.
@@ -1404,12 +1424,14 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     let drops_key = |id: u32| begins(id, "DROP", &["FOREIGN", "CONSTRAINT"]);
     let in_place = algorithm == "INPLACE" && clauses.iter().any(|&id| matches!(words(id)[0].as_str(), "ADD" | "DROP") && !drops_key(id));
     let adds = single.is_none() && clauses.iter().all(|&id| words(id)[0] == "ADD");
-    let stores = |id: u32| {
+    // An index added, which MySQL builds from every row.
+    let builds = |id: u32| {
         let words = words(id);
-        words[0] == "ADD" && !matches!(words.get(1).map(String::as_str), Some("INDEX" | "KEY" | "UNIQUE" | "FULLTEXT" | "SPATIAL" | "CONSTRAINT" | "CHECK" | "FOREIGN" | "PRIMARY" | "PARTITION")) && !(words.iter().any(|w| w == "AS") && !words.iter().any(|w| w == "STORED"))
+        let kind = |w: &str| matches!(w, "INDEX" | "KEY" | "UNIQUE" | "FULLTEXT" | "SPATIAL" | "PRIMARY");
+        words[0] == "ADD" && (words.get(1).is_some_and(|w| kind(w)) || words.get(1).is_some_and(|w| w == "CONSTRAINT") && words.iter().skip(2).take(2).any(|w| kind(w)))
     };
-    let rebuilds = beside && clauses.iter().any(|&id| stores(id));
-    read(Asks::Try(Try { instant: with("instant", &clauses), in_place, own: (own || beside).then(|| with("inplace", &clauses)), rebuilds }), adds)
+    let beside = beside.then(|| clauses.iter().any(|&id| builds(id)));
+    read(Asks::Try(Try { instant: with("instant", &clauses), in_place, own: (own || beside.is_some()).then(|| with("inplace", &clauses)), beside }), adds)
 }
 
 /// How an `alter table` the grammar doesn't read is tried, by its words alone.
@@ -2174,11 +2196,11 @@ mod tests {
             _ => None,
         };
         let reads = |s: &str| read_alter(s, "probe", options, engine).asks;
-        let tried = |instant: &str, own: bool, in_place: bool, rebuilds: bool| {
+        let tried = |instant: &str, own: bool, in_place: bool, beside: Option<bool>| {
             let with = |algorithm: &str| format!("alter table probe algorithm={algorithm}{instant}");
-            Some(Asks::Try(Try { instant: with("instant"), in_place, own: own.then(|| with("inplace")), rebuilds }))
+            Some(Asks::Try(Try { instant: with("instant"), in_place, own: own.then(|| with("inplace")), beside }))
         };
-        let tries = |instant: &str, own: bool, in_place: bool| tried(instant, own, in_place, false);
+        let tries = |instant: &str, own: bool, in_place: bool| tried(instant, own, in_place, None);
         for (sql, instant) in [
             ("alter table `order` rename column n to m", ", rename column n to m"),
             ("alter table t rename to u, modify column v bigint", ", modify column v bigint"),
@@ -2205,20 +2227,25 @@ mod tests {
         ] {
             assert_eq!(reads(sql), tries(instant, false, false), "{sql}");
         }
-        // Beside an index's change, the rest is made in place, which a column MySQL stores rebuilds the table for.
-        for (sql, instant, rebuilds) in [
-            ("alter table t drop foreign key f, add column n int", ", drop foreign key f, add column n int", true),
-            ("alter table t drop constraint f, add column n int", ", drop constraint f, add column n int", true),
-            ("alter table t rename index a to b, add column n int", ", rename index a to b, add column n int", true),
-            ("alter table t drop index a, add column g int as (n + 1) stored", ", drop index a, add column g int as (n + 1) stored", true),
-            ("alter table t drop check c, rename key a to b, add column n int", ", rename key a to b, add column n int", true),
+        // Beside an index's change, the rest is made in place, where an index added reads every row.
+        for (sql, instant, builds) in [
+            ("alter table t drop foreign key f, add column n int", ", drop foreign key f, add column n int", false),
+            ("alter table t drop constraint f, add column n int", ", drop constraint f, add column n int", false),
+            ("alter table t rename index a to b, add column n int", ", rename index a to b, add column n int", false),
+            ("alter table t drop check c, rename key a to b, add column n int", ", rename key a to b, add column n int", false),
             ("alter table t drop foreign key f remove partitioning", ", drop foreign key f remove partitioning", false),
             ("alter table t drop index a, rename column x to y", ", drop index a, rename column x to y", false),
-            ("alter table t drop index a, add column g int as (n + 1)", ", drop index a, add column g int as (n + 1)", false),
-            ("alter table t drop index a, add index b (n)", ", drop index a, add index b (n)", false),
-            ("alter table nokey rename index a to b, add column n int", ", rename index a to b, add column n int", true),
+            ("alter table t drop index a, drop column c", ", drop index a, drop column c", false),
+            ("alter table t drop index a, add index a (n, m)", ", drop index a, add index a (n, m)", true),
+            ("alter table t rename key a to b, add unique key c (n)", ", rename key a to b, add unique key c (n)", true),
+            ("alter table t drop index a, add constraint c unique (n)", ", drop index a, add constraint c unique (n)", true),
+            ("alter table t drop index a, add constraint primary key (id)", ", drop index a, add constraint primary key (id)", true),
+            ("alter table t drop index a, add fulltext index f (s)", ", drop index a, add fulltext index f (s)", true),
+            ("alter table nokey rename index a to b, add column n int", ", rename index a to b, add column n int", false),
+            ("alter table t drop foreign key f, algorithm=inplace, rename column a to b", ", drop foreign key f, rename column a to b", false),
         ] {
-            assert_eq!(reads(sql), tried(instant, true, false, rebuilds), "{sql}");
+            assert_eq!(reads(sql), tried(instant, true, false, Some(builds)), "{sql}");
+
         }
         for (sql, instant, in_place) in [
             ("alter table t algorithm inplace, rename to u, modify column v int, lock=none", ", modify column v int", false),
@@ -2229,7 +2256,6 @@ mod tests {
             ("alter table t add column n int, algorithm=inplace", ", add column n int", true),
             ("alter table t drop n, algorithm=inplace", ", drop n", true),
             ("alter table t drop check c, add column n int, algorithm=inplace", ", add column n int", true),
-            ("alter table t drop foreign key f, algorithm=inplace, rename column a to b", ", drop foreign key f, rename column a to b", false),
         ] {
             assert_eq!(reads(sql), tries(instant, true, in_place), "{sql}");
         }
