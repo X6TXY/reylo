@@ -252,20 +252,27 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     };
     // A statement that nests deeper than the engine reads is the server's to describe alone, which
     // fails nothing, since its types are still sound, but is said on the hover.
-    let notes = if past_bounds { vec![too_deep_note()] } else { Vec::new() };
+    let mut notes = if past_bounds { vec![too_deep_note()] } else { Vec::new() };
     // A JSON_TABLE column that names no collation, where the connection's collation would decide
     // the result (`mysql_json_collation`): refused before the prepare's own error, which can only
     // say that two collations met, and only on some connections.
-    let tree = syntax::mysql::parse_tree_with(&rewritten.sql, dialect.options());
+    // Read as the session reads it, and again with IGNORE_SPACE, as the statement's tree is above.
+    let tree = match syntax::mysql::parse_tree_with(&rewritten.sql, dialect.options()) {
+        tree if tree.errors.is_empty() => tree,
+        _ => syntax::mysql::parse_tree_with(&rewritten.sql, SessionDialect(dialect.0, dialect.1, true).options()),
+    };
     let expanded = |at: usize| written.iter().any(|&(start, end)| (start..end).contains(&rewritten.to_original(at)));
-    if let Some(r) = crate::mysql_json_collation::refusals(&tree, &expanded).into_iter().next() {
+    let refused = crate::mysql_json_collation::refusals(&tree, &expanded);
+    // A statement the engine's grammar does not read is the server's to judge: its own error, or
+    // its types from the prepare with a note that its json_table went unchecked.
+    if refused.iter().any(|r| r.unread) {
+        notes.push("The engine can't read this statement, so it couldn't check its json_table's columns: one of a character type that names no collation takes the connection's, which decides the result wherever its value is compared, sorted, grouped or deduplicated".to_string());
+    } else if let Some(r) = refused.into_iter().next() {
         let database = match crate::structured::Server::of(server.as_deref().unwrap_or_default()).collation {
             Some((charset, collation)) if charset.eq_ignore_ascii_case("utf8mb4") => format!(", as `collate {collation}` for the database's"),
             _ => String::new(),
         };
-        let message = if r.unread {
-            "The engine can't read this statement, so it can't tell where a json_table column's collation would be the connection's: write it so the engine reads it, with a collation on each of the json_table's text columns".to_string()
-        } else if r.labels {
+        let message = if r.labels {
             format!("The json_table column `{}` names no collation, so the connection's collation would decide which of its labels a value matches: write a collation after its type{database}", r.column)
         } else {
             format!("The json_table column `{}` names no collation, so the connection's collation would decide the result here: write the collation of what it meets after its type{database}", r.column)

@@ -31,7 +31,8 @@ pub struct Refusal {
     pub column: String,
     /// Refused where it is defined: an ENUM or a SET, whose labels a value matches.
     pub labels: bool,
-    /// The statement does not read as a tree, so where its JSON_TABLE's columns go can't be told.
+    /// The statement does not read as a tree, so where its JSON_TABLE's columns go can't be told:
+    /// noted, not refused, since the server may read what the engine's grammar does not.
     pub unread: bool,
 }
 
@@ -45,6 +46,8 @@ enum Needs {
 }
 
 struct Column {
+    /// The JSON_TABLE, which a NATURAL join compares the columns of where it is one of its sides.
+    table: NodeId,
     /// The SELECT whose FROM holds the JSON_TABLE, which a bare `*` of that SELECT reads.
     select: Option<NodeId>,
     /// The JSON_TABLE's alias, unquoted.
@@ -56,7 +59,8 @@ struct Column {
 /// Each place in `tree` the result depends on the collation of a JSON_TABLE column that names none,
 /// in text order. `written` says whether an offset is text a structured parameter's expansion wrote,
 /// whose JSON_TABLEs are Reylo's own and compile as they always have. A statement that does not read
-/// as a tree is refused at its first JSON_TABLE the author wrote, since nothing in it can be placed.
+/// as a tree gives one `unread` entry, at its first JSON_TABLE the author wrote, since nothing in it
+/// can be placed.
 pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
     if !tree.errors.is_empty() {
         return (0..tree.nodes.len() as NodeId)
@@ -72,7 +76,7 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
         if kind(tree, id) == "JsonTable" && !written(tree.node(id).start as usize) {
             let alias = alias(tree, id);
             let select = std::iter::successors(Some(id), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "SelectStmt");
-            json_columns(tree, id, select, &alias, &mut columns, &mut out);
+            json_columns(tree, id, id, select, &alias, &mut columns, &mut out);
         }
     }
     if columns.is_empty() {
@@ -107,11 +111,11 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
                     out.push(refuse(&c.name));
                 }
             }
-            // A natural join compares every column the two sides share.
+            // A natural join compares every column its two sides share, a JSON_TABLE's among them.
             // Judged by its NATURAL, which a join beside an expansion's text may hold where the join
             // itself starts in that text.
             "JoinTable" if tree.children(id).iter().any(|&c| kind(tree, c) == "\"NATURAL\"" && !written(tree.node(c).start as usize)) => {
-                if let Some(c) = columns.iter().find(|c| c.needs == Needs::Collation) {
+                if let Some(c) = columns.iter().find(|c| c.needs == Needs::Collation && descendants(tree, id).any(|n| n == c.table)) {
                     out.push(refuse(&c.name));
                 }
             }
@@ -196,7 +200,7 @@ fn alias(tree: &Tree, json_table: NodeId) -> Option<String> {
 
 /// The columns of a JSON_TABLE's COLUMNS list that leave their collation to the connection, nested
 /// ones included; each ENUM or SET among them is refused where it is defined.
-fn json_columns(tree: &Tree, id: NodeId, select: Option<NodeId>, alias: &Option<String>, columns: &mut Vec<Column>, out: &mut Vec<Refusal>) {
+fn json_columns(tree: &Tree, table: NodeId, id: NodeId, select: Option<NodeId>, alias: &Option<String>, columns: &mut Vec<Column>, out: &mut Vec<Refusal>) {
     for &c in tree.children(id) {
         match kind(tree, c) {
             "JsonTableColumn" => {
@@ -209,12 +213,12 @@ fn json_columns(tree: &Tree, id: NodeId, select: Option<NodeId>, alias: &Option<
                             let n = tree.node(c);
                             out.push(Refusal { start: n.start as usize, end: n.end as usize, column: name.clone(), labels: true, unread: false });
                         }
-                        columns.push(Column { select, alias: alias.clone(), name, needs });
+                        columns.push(Column { table, select, alias: alias.clone(), name, needs });
                     }
                 }
-                json_columns(tree, c, select, alias, columns, out);
+                json_columns(tree, table, c, select, alias, columns, out);
             }
-            _ => json_columns(tree, c, select, alias, columns, out),
+            _ => json_columns(tree, table, c, select, alias, columns, out),
         }
     }
 }
@@ -502,6 +506,9 @@ mod tests {
         let tree = syntax::mysql::parse_tree(sql);
         let natural = sql.find("natural").unwrap();
         assert_eq!(refusals(&tree, &|at| at < natural - 4).len(), 1);
+        // A NATURAL join of other tables compares none of the JSON_TABLE's columns.
+        let tree = syntax::mysql::parse_tree("select j.v from json_table(?, '$' columns (v varchar(9) path '$')) j, (users natural join profiles)");
+        assert!(refusals(&tree, &|_| false).is_empty());
     }
 
     #[test]
