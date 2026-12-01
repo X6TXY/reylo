@@ -104,10 +104,12 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
                     }
                 }
             }
-            // A column a USING list joins on is compared.
+            // A column a USING list joins on is compared, where the join's sides hold its JSON_TABLE:
+            // one reached through a derived table or a WITH query is refused where that query reads it.
             "ColumnName" if parents[id as usize].is_some_and(|p| kind(tree, p) == "ColumnNameList" && under(tree, &parents, p, "JoinTable")) => {
                 let name = tree.children(id).iter().filter(|&&c| kind(tree, c) == "Identifier").map(|&c| unquote(tree.slice(c))).last().unwrap_or_default();
-                if let Some(c) = matches(None, &name).first() {
+                let join = std::iter::successors(Some(id), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "JoinTable").expect("under a JoinTable");
+                if let Some(c) = matches(None, &name).into_iter().find(|c| descendants(tree, join).any(|n| n == c.table)) {
                     out.push(refuse(&c.name));
                 }
             }
@@ -274,6 +276,8 @@ fn passes_through(tree: &Tree, parents: &[Option<NodeId>], id: NodeId) -> bool {
         let kids = tree.children(p);
         match kind(tree, p) {
             "SimpleExpr" | "BitExpr" | "PredicateExpr" | "BoolPri" | "Expression" if kids.len() == 1 => cur = p,
+            // `(x)` is x.
+            "SimpleExpr" if kids.len() == 3 && kind(tree, kids[0]) == "'('" && kids[1] == cur && kind(tree, kids[2]) == "')'" => cur = p,
             // `x IS [NOT] NULL`.
             "BoolPri" if kids.len() == 3 && kind(tree, kids[2]) == "\"NULL\"" && kind(tree, kids[1]) == "IsOrNotOp" => return true,
             // `BINARY x`: the value is a binary string, which has no collation.
@@ -319,10 +323,14 @@ fn projected(tree: &Tree, parents: &[Option<NodeId>], field: NodeId) -> bool {
         }
         if leaves.is_empty() {
             if let Some(&expr) = kids.first().filter(|&&e| kind(tree, e) != "'*'" && kids.len() <= 2) {
-                collect_leaves(tree, collapse(tree, expr), &mut leaves);
+                let inner = collapse(tree, expr);
+                if kind(tree, inner) == "SimpleIdent" {
+                    collect_leaves(tree, inner, &mut leaves);
+                }
             }
         }
         // MySQL reads a quoted alias's escapes, drops its leading space and keeps its first 256 bytes,
+        // and names a field with no alias that reads no name, as `(j.v)`, by its text,
         // so only a plain name, no longer than a column's 64 characters, is one whose every spelling
         // this can tell apart.
         leaves.last().map(|&l| tree.slice(l)).filter(|text| !text.starts_with(['\'', '"'])).map(unquote).filter(|name| !name.is_empty() && name.chars().count() <= 64 && name.chars().all(|c| !c.is_whitespace() && !c.is_control() && c != '\\'))
@@ -439,6 +447,9 @@ mod tests {
             "select j.n from # j where j.k = 'a' and j.l = 'a' group by j.k order by j.l",
             "select distinct j.n from # j",
             "select u.v from u join # j on u.id = j.n where u.v = 'a'",
+            "select (j.v) as v, ((j.v)) from # j",
+            "insert into t (a) select (j.v) from # j",
+            "select j.n from # j, u join w using (v)",
         ] {
             assert_eq!(refused(sql), Vec::<String>::new(), "{sql}");
         }
@@ -556,5 +567,11 @@ mod tests {
         assert_eq!(refused("select `J`.`V` from # j where `j`.`v` = 'a'"), ["v"]);
         // An unqualified name may be the column, so it counts.
         assert_eq!(refused("select n from u, # j where v = 'a'"), ["v"]);
+        // A USING list joins the columns of its own sides.
+        assert_eq!(refused("select j.n from u join # j using (v)"), ["v"]);
+        assert_eq!(refused("select j.n from # j join u using (v)"), ["v"]);
+        // A field that reads no name goes by its text, which a bare ORDER BY name may mean.
+        assert_eq!(refused("select (j.v) from # j order by x"), ["v"]);
+        assert_eq!(refused("select (j.v) = 'a' from # j"), ["v"]);
     }
 }
