@@ -1320,14 +1320,12 @@ fn text_member(m: &Member) -> bool {
     m.schema.is_none() && matches!(base, "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set")
 }
 
-/// Whether a MySQL type is a character type and its length alone, `varchar(40)` or `text`: not one
-/// that names its character set, and not an ENUM or a SET, whose collation decides which label a
-/// value stores.
-fn bare_text(ty: &str) -> bool {
-    let t = mysql_type(ty);
-    let base = t.split(['(', ' ']).next().unwrap_or("");
-    let rest = t[base.len()..].trim_start_matches(" varying");
-    matches!(base, "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext") && (rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')')))
+/// Whether a MySQL member is a character type and its length alone, `varchar(40)` or `text`: not
+/// one that names its character set, and not an ENUM or a SET, whose collation decides which label
+/// a value stores.
+fn bare_text(m: &Member) -> bool {
+    let t = mysql_type(&m.ty);
+    text_member(m) && !text_qualified(m) && !t.starts_with("enum") && !t.starts_with("set")
 }
 
 /// Whether a MySQL text member's type says more than its name and length or labels: a character
@@ -1573,7 +1571,7 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     // name none. A character set other than JSON's own would convert the JSON's text
                     // into it.
                     let collate = match &server.collation {
-                        Some((charset, collation)) if !read && found.one && m.schema.is_none() && !binary(m, dialect) && bare_text(&ty) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
+                        Some((charset, collation)) if !read && found.one && m.schema.is_none() && !binary(m, dialect) && bare_text(m) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
                         _ => String::new(),
                     };
                     w.member(k, &format!("{} {ty}{collate} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
@@ -2393,7 +2391,7 @@ fn modifiers(written: &str) -> String {
 fn mysql_type(written: &str) -> String {
     let mut t: String = written.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     t = t.replace(" (", "(").replace("( ", "(").replace(" )", ")").replace(", ", ",").replace(" ,", ",");
-    for (from, to) in [("character varying", "varchar"), ("double precision", "double"), ("character", "char"), ("integer", "int"), ("numeric", "decimal"), ("fixed", "decimal")] {
+    for (from, to) in [("character varying", "varchar"), ("char varying", "varchar"), ("double precision", "double"), ("character", "char"), ("integer", "int"), ("numeric", "decimal"), ("fixed", "decimal")] {
         if t.starts_with(from) {
             t = format!("{to}{}", &t[from.len()..]);
         }
@@ -2724,6 +2722,10 @@ mod tests {
         assert!(written.contains("`reylo.j`.`y` AS `y`") && written.contains("`y` varchar(8) character set utf8mb4 PATH"), "{written}");
         assert!(written.contains("`reylo.j`.`z` COLLATE latin1_swedish_ci AS `z`") && written.contains("CHARACTER SET latin1 COLLATE latin1_swedish_ci PATH '$.\"z\"'"), "{written}");
         assert!(written.contains("`reylo.j`.`w` AS `w`"), "{written}");
+        // `char varying` is `varchar`, so a read of one names the database's collation too.
+        let sql = "select r.a from :p::rows(a char varying(40) not null) r";
+        let read = expand(sql, find(sql, Dialect::Mysql, &mysql_8()).unwrap(), Dialect::Mysql, &mysql_8()).sql;
+        assert!(read.contains("`a` char varying(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH") && read.contains("`reylo.j`.`a` COLLATE utf8mb4_0900_ai_ci AS `a`"), "{read}");
         // An insert's members take the target columns' character sets when stored, so they are declared as written.
         let sql = "insert into t :p::rows(x varchar(32) not null)";
         assert!(!expand(sql, find(sql, Dialect::Mysql, &latin1).unwrap(), Dialect::Mysql, &latin1).sql.contains("CHARACTER SET"));
