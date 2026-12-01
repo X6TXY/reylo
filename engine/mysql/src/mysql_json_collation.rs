@@ -109,6 +109,7 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
             "ColumnName" if parents[id as usize].is_some_and(|p| kind(tree, p) == "ColumnNameList" && under(tree, &parents, p, "JoinTable")) => {
                 let name = tree.children(id).iter().filter(|&&c| kind(tree, c) == "Identifier").map(|&c| unquote(tree.slice(c))).last().unwrap_or_default();
                 let join = std::iter::successors(Some(id), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "JoinTable").expect("under a JoinTable");
+                let join = operands(tree, &parents, join);
                 if let Some(c) = matches(None, &name).into_iter().find(|c| descendants(tree, join).any(|n| n == c.table)) {
                     out.push(refuse(&c.name));
                 }
@@ -117,7 +118,8 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
             // Judged by its NATURAL, which a join beside an expansion's text may hold where the join
             // itself starts in that text.
             "JoinTable" if tree.children(id).iter().any(|&c| kind(tree, c) == "\"NATURAL\"" && !written(tree.node(c).start as usize)) => {
-                if let Some(c) = columns.iter().find(|c| c.needs == Needs::Collation && descendants(tree, id).any(|n| n == c.table)) {
+                let join = operands(tree, &parents, id);
+                if let Some(c) = columns.iter().find(|c| c.needs == Needs::Collation && descendants(tree, join).any(|n| n == c.table)) {
                     out.push(refuse(&c.name));
                 }
             }
@@ -390,6 +392,17 @@ fn projected(tree: &Tree, parents: &[Option<NodeId>], field: NodeId) -> bool {
 }
 
 /// The node `id` only wraps, down a chain of nodes with one child each.
+/// The join whose tables a join's USING or NATURAL compares. The grammar nests the joins after a join
+/// with no ON or USING of its own in its right operand, `a JOIN (b JOIN c USING (v))`, which MySQL
+/// reads as `(a JOIN b) JOIN c USING (v)`, so such a join's operands reach out to the bare join's.
+fn operands(tree: &Tree, parents: &[Option<NodeId>], join: NodeId) -> NodeId {
+    let mut join = join;
+    while let Some(outer) = parents[join as usize].filter(|&r| kind(tree, r) == "TableRef").and_then(|r| parents[r as usize].filter(|&o| kind(tree, o) == "JoinTable" && matches!(tree.children(o), [_, op, right] if *right == r && matches!(kind(tree, *op), "CrossOpt" | "\"STRAIGHT_JOIN\"")))) {
+        join = outer;
+    }
+    join
+}
+
 fn collapse(tree: &Tree, id: NodeId) -> NodeId {
     let mut n = id;
     while let [only] = tree.children(n) {
@@ -570,6 +583,9 @@ mod tests {
         // A USING list joins the columns of its own sides.
         assert_eq!(refused("select j.n from u join # j using (v)"), ["v"]);
         assert_eq!(refused("select j.n from # j join u using (v)"), ["v"]);
+        // MySQL reads `j JOIN u JOIN w USING (v)` as `(j JOIN u) JOIN w USING (v)`, so it may compare `j.v`.
+        assert_eq!(refused("select j.n from # j join u join w using (v)"), ["v"]);
+        assert_eq!(refused("select j.n from # j join u natural join w"), ["v"]);
         // A field that reads no name goes by its text, which a bare ORDER BY name may mean.
         assert_eq!(refused("select (j.v) from # j order by x"), ["v"]);
         assert_eq!(refused("select (j.v) = 'a' from # j"), ["v"]);
