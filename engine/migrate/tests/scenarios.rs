@@ -5698,8 +5698,8 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     tries.push(("counts".into(), "lock tables counts write, kept write;\nalter table counts rename to old, algorithm=copy;\nalter table kept rename to counts, algorithm=copy;\nalter table counts add column n int;\nunlock tables;".into(), copied_names, Some([blocks("counts"), blocks("kept"), untried.replace("users", "counts")].join(" / "))));
     tries.push(("users".into(), "lock tables calm write, users write;\nalter table calm rename to still;\nalter table users modify column v bigint;\nunlock tables;".into(), base.concat().replace("table calm", "table still").replace("table users (id int not null, v int", "table users (id int not null, v bigint"), Some(rewrites.into())));
     // Keys switched beside another change, and a check dropped before one the copy's check decides.
-    tries.push(("child".into(), "drop foreign key child_f, enable keys".into(), base.concat().replace(of_child, key), Some(untried.replace("users", "child"))));
-    tries.push(("kept".into(), "drop check kept_v, disable keys".into(), base.concat().replace(of_kept, ""), Some(untried.replace("users", "kept"))));
+    tries.push(("child".into(), "drop foreign key child_f, enable keys".into(), base.concat().replace(of_child, key), Some(format!("blocks reads and writes to child while it reads every row"))));
+    tries.push(("kept".into(), "drop check kept_v, disable keys".into(), base.concat().replace(of_kept, ""), Some(format!("blocks reads and writes to kept while it reads every row"))));
     tries.push(("kept".into(), "drop check kept_v;\nalter table kept modify column v bigint, lock=shared".into(), base.concat().replace(&format!("v int, primary key (id){of_kept}"), "v bigint, primary key (id)"), Some(untried.replace("users", "kept"))));
     tries.push(("counts".into(), "add column n int, lock=shared".into(), counts_as(keyed("counts").replace("v int,", "v int, n int,")), Some(blocks("counts"))));
     // An executable comment's name.
@@ -5792,10 +5792,24 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "uncheck", &blocking, log).await).await, 0, "{}", p.peek());
     assert_eq!(p.dev().await, 0, "{}", p.peek());
     p.output();
+    // Without a primary key of its own, an InnoDB table's first unique index on columns never null is
+    // its own: dropped, MySQL copies the table, so what is dropped is said to be uncertain.
+    let keyless = |unique: &str, v: u8| format!("{}{}create table loose (id int not null, v int{unique}) engine=innodb;\ncreate trigger loose_touch before update on loose for each row set new.v = {v};\n", base.concat().replace(of_copied, ""), touch(2));
+    p.schema(&keyless(", unique key loose_id (id)", 1));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "loose", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.exec("insert into loose values (1, 1), (2, 2)").await;
+    p.schema(&keyless("", 2));
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "unkey", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert!(p.output().contains(&format!("! It {}", untried.replace("users", "loose"))));
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.output();
     // On an InnoDB table: a check enforced again reads every row, one that isn't reads none, and nor do
     // an index dropped or renamed, or the table's comment or next `auto_increment`.
     let kept = |constraint: &str, keys: &str, options: &str| checked("kept", "innodb").replace(of_kept, &format!("{keys}{constraint}")).replace("engine=innodb", &format!("engine=innodb{options}"));
-    let touched = |table: String, v: u8| format!("{}{}{table}create trigger kept_touch before update on kept for each row set new.v = {v};\n", base.concat().replace(of_copied, "").replace(&checked("kept", "innodb"), ""), touch(2));
+    let loose = "create table loose (id int not null, v int) engine=innodb;\ncreate trigger loose_touch before update on loose for each row set new.v = 2;\n";
+    let touched = |table: String, v: u8| format!("{}{}{loose}{table}create trigger kept_touch before update on kept for each row set new.v = {v};\n", base.concat().replace(of_copied, "").replace(&checked("kept", "innodb"), ""), touch(2));
     p.schema(&touched(kept(", constraint kept_v check (v < 100)", ", key kept_k (v)", ""), 1));
     assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "touch_kept", &Default::default(), log).await).await, 0, "{}", p.peek());
     assert_eq!(p.dev().await, 0, "{}", p.peek());
@@ -5806,6 +5820,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
         ("unindex", ", constraint kept_v check (v < 200) not enforced", "", "", false),
         ("comment", ", constraint kept_v check (v < 200) not enforced", "", " comment='kept'", false),
         ("enforce", ", constraint kept_v check (v < 300)", "", " comment='kept'", true),
+        ("uncomment", ", constraint kept_v check (v < 300) not enforced", "", "", false),
     ] {
         v += 1;
         p.schema(&touched(kept(constraint, keys, options), v));
