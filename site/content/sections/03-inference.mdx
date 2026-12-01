@@ -451,7 +451,7 @@ with input as (
       "sort": { "enum": ["newest", "oldest", "title"], "default": "newest" }
     },
     "additionalProperties": false
-  }') as f)
+  }') as f) as f
 )
 select p.id, p.title, u.name as author
 from input, posts p
