@@ -28,7 +28,7 @@ export const DIAGNOSTIC = {
   noDatabase: 4,
   /** The database cannot be reached, or its schema cannot be read (src/analyze.ts). */
   unreachable: 5,
-  /** The database refused the statement, at the place its error names, or an app's own SQLite driver did (each database's engine; src/analyze.ts). */
+  /** The database refused the statement, at the place its error names, or an app's own SQLite driver did, or the engine did where the result would depend on the connection's collation (each database's engine; engine/mysql/src/mysql_json_collation.rs; src/analyze.ts). */
   refused: 6,
   /** The content mapper has no project for the file (src/mapper-server.ts). */
   noProject: 9,

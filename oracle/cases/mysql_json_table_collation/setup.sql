@@ -6,7 +6,8 @@
 -- `status_labels`), and passes the value through where it reads the same on every connection: a
 -- column of the statement's rows, a value it inserts, a value inside JSON (`shape`, `insert_names`).
 -- A column that names its collation types (`names_in_collated`, `key_and_list`, `nested_tags`,
--- `join_like`), and so does a number. A `::rows(…)` or `::row(…)` parameter's text names the
+-- `join_like`, and `connection_collation_named`, whose column meets one of another collation than
+-- the database's), and so does a number. A `::rows(…)` or `::row(…)` parameter's text names the
 -- database's collation itself (`rows_parameter`, `row_upsert`, which is only prepared: no generated
 -- value is a row).
 create table users (id int primary key, name varchar(40) not null, tag varchar(20), code varchar(20) collate utf8mb4_bin, legacy varchar(20) collate utf8mb4_unicode_ci);

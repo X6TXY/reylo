@@ -1548,10 +1548,10 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
             } else {
                 // A derived table over the JSON_TABLE, never the JSON_TABLE alone: MySQL refuses
                 // a locking clause over a query that reads a table function ("Table r appears in
-                // multiple locking clauses") and LATERAL before one. A text member is given the
-                // database's collation explicitly, so that it compares with a column of any
-                // collation, a literal and a parameter; the JSON_TABLE's own column has the
-                // connection's (docs/structured-params.md, Positions).
+                // multiple locking clauses") and LATERAL before one. A text member is read in the
+                // database's collation, named explicitly, so that it compares with a column of any
+                // collation, a literal and a parameter, whatever the JSON_TABLE's own column has
+                // (docs/structured-params.md, Positions).
                 w.push("(SELECT ");
                 for (k, m) in ms.iter().enumerate() {
                     if k > 0 {

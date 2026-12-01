@@ -413,7 +413,7 @@ test("MySQL: a JSON_TABLE column that names no collation passes its value throug
     await insert.run(own.db, { names: ["Ada"] });
     assert.deepEqual(await own.rows("select body from notes where id = 9"), [{ body: "Ada" }]);
     // Where the connection's collation would decide the result, the column is named with the collation to write.
-    const refusal = (column: string) => new RegExp(`The json_table column \`${column}\` names no collation, so the connection's collation would decide the result here: write \`collate ${collation}\`, the database's, after its type`);
+    const refusal = (column: string) => new RegExp(`The json_table column \`${column}\` names no collation, so the connection's collation would decide the result here: write the collation of what it meets after its type, as \`collate ${collation}\` for the database's`);
     for (const [name, sql, column] of [
       ["join", `select p.id from people p join ${table("n varchar(40)")} on p.legacy = j.n\n`, "n"],
       ["distinct", `select distinct j.n from ${table("n varchar(40)")}\n`, "n"],
@@ -422,14 +422,16 @@ test("MySQL: a JSON_TABLE column that names no collation passes its value throug
       ["nested", "select p.id from people p join json_table(:d::json('{\"type\": \"object\"}'), '$' columns (nested path '$.tags[*]' columns (tag varchar(20) path '$'))) as j on p.name = j.tag\n", "tag"],
       ["beside", `select p.id from people p join :r::rows(a varchar(9) not null) as r on r.a = p.name join ${table("mine varchar(40)")} on p.name = j.mine\n`, "mine"],
     ] as const) {
-      // The type check reports it at the place, as a refused statement's error.
+      // The type check reports it at the reference, and a build fails on it, as on a statement the database refuses.
       const { diagnostics } = (await transform(root, { [`${name}.sql`]: sql }))[`${name}.sql`]!;
       assert.equal(diagnostics.length, 1, name);
       assert.match(diagnostics[0]!.messageText, refusal(column), name);
+      assert.match(sql.slice(diagnostics[0]!.start, diagnostics[0]!.start + diagnostics[0]!.length), new RegExp(`^(j\\.)?${column}$`), name);
+      await assert.rejects(built(root, name, sql), refusal(column), name);
     }
     const labels = "select j.s from json_table(:d::json('{\"type\": \"array\", \"items\": {\"type\": \"string\"}}'), '$[*]' columns (s enum('ready', 'done') path '$')) as j\n";
     const labelled = (await transform(root, { "labels.sql": labels }))["labels.sql"]!.diagnostics;
-    assert.match(labelled[0]?.messageText ?? "", new RegExp(`The json_table column \`s\` names no collation, so the connection's collation would decide which of its labels a value matches: write \`collate ${collation}\`, the database's, after its type`));
+    assert.match(labelled[0]?.messageText ?? "", new RegExp(`The json_table column \`s\` names no collation, so the connection's collation would decide which of its labels a value matches: write a collation after its type, as \`collate ${collation}\` for the database's`));
     // Named, the same statements type and run on any connection.
     const named = await built(root, "named", `select distinct p.id from people p join ${table(`n varchar(40) collate ${collation}`)} on p.name = j.n order by p.id\n`);
     assert.deepEqual(await rows(named, { names: ["Ada", "ada"] }), [{ id: 1 }]);

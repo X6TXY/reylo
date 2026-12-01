@@ -259,17 +259,20 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let tree = syntax::mysql::parse_tree_with(&rewritten.sql, dialect.options());
     let expanded = |at: usize| written.iter().any(|&(start, end)| (start..end).contains(&rewritten.to_original(at)));
     if let Some(r) = crate::mysql_json_collation::refusals(&tree, &expanded).into_iter().next() {
-        let named = match crate::structured::Server::of(server.as_deref().unwrap_or_default()).collation {
-            Some((charset, collation)) if charset.eq_ignore_ascii_case("utf8mb4") => format!("`collate {collation}`, the database's,"),
-            _ => "a `collate`".to_string(),
+        let database = match crate::structured::Server::of(server.as_deref().unwrap_or_default()).collation {
+            Some((charset, collation)) if charset.eq_ignore_ascii_case("utf8mb4") => format!(", as `collate {collation}` for the database's"),
+            _ => String::new(),
         };
-        let message = if r.labels {
-            format!("The json_table column `{}` names no collation, so the connection's collation would decide which of its labels a value matches: write {named} after its type", r.column)
+        let message = if r.unread {
+            "The engine can't read this statement, so it can't tell where a json_table column's collation would be the connection's: write it so the engine reads it, with a collation on each of the json_table's text columns".to_string()
+        } else if r.labels {
+            format!("The json_table column `{}` names no collation, so the connection's collation would decide which of its labels a value matches: write a collation after its type{database}", r.column)
         } else {
-            format!("The json_table column `{}` names no collation, so the connection's collation would decide the result here: write {named} after its type", r.column)
+            format!("The json_table column `{}` names no collation, so the connection's collation would decide the result here: write the collation of what it meets after its type{database}", r.column)
         };
         let (start, end) = (rewritten.to_original(r.start), rewritten.to_original(r.end));
-        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 10, server_code: None }]));
+        // Refused as the database refuses a statement: it fails the build, and nothing is typed.
+        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 6, server_code: None }]));
     }
     let raw = match raw {
         Ok(r) => r,

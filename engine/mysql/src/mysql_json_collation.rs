@@ -31,6 +31,8 @@ pub struct Refusal {
     pub column: String,
     /// Refused where it is defined: an ENUM or a SET, whose labels a value matches.
     pub labels: bool,
+    /// The statement does not read as a tree, so where its JSON_TABLE's columns go can't be told.
+    pub unread: bool,
 }
 
 /// What a JSON_TABLE column's definition leaves to the connection.
@@ -53,8 +55,16 @@ struct Column {
 
 /// Each place in `tree` the result depends on the collation of a JSON_TABLE column that names none,
 /// in text order. `written` says whether an offset is text a structured parameter's expansion wrote,
-/// whose JSON_TABLEs name their own collations or read through one.
+/// whose JSON_TABLEs are Reylo's own and compile as they always have. A statement that does not read
+/// as a tree is refused at its first JSON_TABLE the author wrote, since nothing in it can be placed.
 pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
+    if !tree.errors.is_empty() {
+        return (0..tree.nodes.len() as NodeId)
+            .filter(|&id| tree.node(id).leaf && kind(tree, id) == "\"JSON_TABLE\"" && !written(tree.node(id).start as usize))
+            .take(1)
+            .map(|id| Refusal { start: tree.node(id).start as usize, end: tree.node(id).end as usize, column: String::new(), labels: false, unread: true })
+            .collect();
+    }
     let parents = parents(tree);
     let mut columns = Vec::new();
     let mut out = Vec::new();
@@ -71,10 +81,10 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
     let matches = |qualifier: Option<&str>, name: &str| columns.iter().filter(move |c| c.needs == Needs::Collation && same(&c.name, name) && qualifier.is_none_or(|q| c.alias.as_deref().is_some_and(|a| same(a, q)))).collect::<Vec<_>>();
     for id in 0..tree.nodes.len() as NodeId {
         let node = tree.node(id);
-        if written(node.start as usize) {
+        if written(node.start as usize) && kind(tree, id) != "JoinTable" {
             continue;
         }
-        let refuse = |column: &str| Refusal { start: node.start as usize, end: node.end as usize, column: column.to_string(), labels: false };
+        let refuse = |column: &str| Refusal { start: node.start as usize, end: node.end as usize, column: column.to_string(), labels: false, unread: false };
         match kind(tree, id) {
             "SimpleIdent" => {
                 let parts: Vec<String> = tree.children(id).iter().filter(|&&c| kind(tree, c) == "Identifier").map(|&c| unquote(tree.slice(c))).collect();
@@ -98,7 +108,9 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
                 }
             }
             // A natural join compares every column the two sides share.
-            "JoinTable" if tree.children(id).iter().any(|&c| kind(tree, c) == "\"NATURAL\"") => {
+            // Judged by its NATURAL, which a join beside an expansion's text may hold where the join
+            // itself starts in that text.
+            "JoinTable" if tree.children(id).iter().any(|&c| kind(tree, c) == "\"NATURAL\"" && !written(tree.node(c).start as usize)) => {
                 if let Some(c) = columns.iter().find(|c| c.needs == Needs::Collation) {
                     out.push(refuse(&c.name));
                 }
@@ -195,7 +207,7 @@ fn json_columns(tree: &Tree, id: NodeId, select: Option<NodeId>, alias: &Option<
                     if let Some(needs) = needs(tree, kids[1]) {
                         if needs == Needs::Labels {
                             let n = tree.node(c);
-                            out.push(Refusal { start: n.start as usize, end: n.end as usize, column: name.clone(), labels: true });
+                            out.push(Refusal { start: n.start as usize, end: n.end as usize, column: name.clone(), labels: true, unread: false });
                         }
                         columns.push(Column { select, alias: alias.clone(), name, needs });
                     }
@@ -476,6 +488,20 @@ mod tests {
             assert!(!refused(sql).is_empty(), "{sql}");
             assert!(refused(sql).iter().all(|c| c == "v"), "{sql}: {:?}", refused(sql));
         }
+    }
+
+    #[test]
+    fn a_statement_that_does_not_read_is_refused_at_its_json_table_and_an_expansion_is_judged_by_its_own_text() {
+        let tree = syntax::mysql::parse_tree("select j.v from json_table(?, '$' columns (v varchar(9) path '$')) j where j.v = = 'a'");
+        assert!(!tree.errors.is_empty());
+        let refused = refusals(&tree, &|_| false);
+        assert!(refused.len() == 1 && refused[0].unread, "{refused:?}");
+        assert!(refusals(&tree, &|_| true).is_empty());
+        // A NATURAL join the expansion's text starts is the author's where its NATURAL is.
+        let sql = "select r.x from (select 1 as x) r natural join json_table(?, '$' columns (v varchar(9) path '$')) j";
+        let tree = syntax::mysql::parse_tree(sql);
+        let natural = sql.find("natural").unwrap();
+        assert_eq!(refusals(&tree, &|at| at < natural - 4).len(), 1);
     }
 
     #[test]
