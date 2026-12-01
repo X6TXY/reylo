@@ -240,7 +240,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         let cascades = crate::does::read(&rewritten.sql, dialect.options()).is_none_or(|read| read.does(kind(Some(statement))).cascades);
         crate::errors::prefetch(kind(Some(statement)), &crate::mysql_params::tables(statement), cascades, crate::mysql_params::reads_by_schema(statement), host);
     }
-    let (raw, (misread, ignore_space), pipes, _) = (raw?, misread?, pipes?, server?);
+    let (raw, (misread, ignore_space), pipes, server) = (raw?, misread?, pipes?, server?);
     let misread = misread.or_else(|| pipes.clone().err());
     // The tree again where the session reads `||` or a spaced built-in otherwise than the default.
     let session = SessionDialect(dialect.0, !matches!(pipes, Ok(false)), ignore_space);

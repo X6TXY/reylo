@@ -58,7 +58,7 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
     let mut out = Vec::new();
     for id in 0..tree.nodes.len() as NodeId {
         if kind(tree, id) == "JsonTable" && !written(tree.node(id).start as usize) {
-            let alias = parents[id as usize].and_then(|factor| alias(tree, factor));
+            let alias = alias(tree, id);
             json_columns(tree, id, &alias, &mut columns, &mut out);
         }
     }
@@ -147,10 +147,10 @@ fn unquote(text: &str) -> String {
     text.to_string()
 }
 
-/// The alias of the JSON_TABLE a table factor holds.
-fn alias(tree: &Tree, factor: NodeId) -> Option<String> {
+/// A JSON_TABLE's alias, which its own `AS` part holds.
+fn alias(tree: &Tree, json_table: NodeId) -> Option<String> {
     let mut found = None;
-    let mut stack: Vec<NodeId> = tree.children(factor).iter().copied().filter(|&c| kind(tree, c) != "JsonTable").collect();
+    let mut stack: Vec<NodeId> = tree.children(json_table).iter().copied().filter(|&c| kind(tree, c) == "TableAsNameOpt").collect();
     while let Some(n) = stack.pop() {
         if kind(tree, n) == "Identifier" {
             found = Some(unquote(tree.slice(n)));
