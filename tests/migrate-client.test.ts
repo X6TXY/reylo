@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeBinary } from "../src/native.ts";
@@ -279,7 +280,8 @@ test("migrate(client) with no engine installed deploys the migrations of the dir
   writeFileSync(join(root, "reylo", "migrations", "init.sql"), "create table wrong (id int);\n");
   const db = await postgresDatabase("mclient_dir");
   const pg = createRequire(join(ROOT, "lab", "drivers", "package.json")).resolve("pg");
-  const app = `import pg from ${JSON.stringify(pg)};\nimport { migrate } from "reylo";\nconst pool = new pg.Pool({ connectionString: process.env.APP_URL });\nconsole.log(JSON.stringify(await migrate(pool)));\nawait pool.end();\n`;
+  // As a URL, which Node's import takes on Windows too, where an absolute path has a drive letter.
+  const app = `import pg from ${JSON.stringify(pathToFileURL(pg).href)};\nimport { migrate } from "reylo";\nconst pool = new pg.Pool({ connectionString: process.env.APP_URL });\nconsole.log(JSON.stringify(await migrate(pool)));\nawait pool.end();\n`;
   writeFileSync(join(root, "app.mjs"), app);
   try {
     const r = spawnSync(process.execPath, ["app.mjs"], { cwd: root, encoding: "utf8", env: { ...process.env, APP_URL: db.url, REYLO_ENGINE_PATH: join(root, "no-engine") } });
@@ -474,6 +476,36 @@ test("migrate(client) reports a migration's constraint broken by rows the table 
       writeFileSync(join(root, "reylo", "migrations", "20990101000000_short.sql"), "alter table users add constraint name_short check (char_length(name) < 3);\n");
       await assert.rejects(inProject(root, () => migrate(client)), (e: Error & { problems?: { code: string }[] }) => {
         assert.deepEqual((e.problems ?? []).map((p) => p.code), ["rows-break-constraint"], `${kind}: ${e.message}`);
+        return true;
+      });
+    } finally {
+      await closed(client);
+      await db.drop();
+      await dev.drop();
+    }
+  }
+});
+
+// A NOT NULL set over rows that hold nulls fails naming its column alone, which the app's client
+// gives as postgres.js's `column_name` and pg's `column`.
+test("migrate(client) reports a NOT NULL broken by rows the table holds, by its column", { skip: pgLive }, async () => {
+  const pg = driver("pg");
+  const postgres = driver("postgres");
+  for (const kind of ["pool", "postgres.js"] as const) {
+    const dev = await postgresDatabase(`mclient_dev14_${kind.replace(".", "")}`);
+    const { root, migration } = project(dev.url);
+    rmSync(join(root, "reylo", "reylo.lock"));
+    writeFileSync(join(root, "reylo", "migrations", "20990101000000_bio.sql"), "alter table users add column bio text;\n");
+    const db = await postgresDatabase(`mclient_nulls_${kind.replace(".", "")}`);
+    const client = kind === "pool" ? new pg.Pool({ connectionString: db.url }) : postgres(db.url, { max: 1, onnotice: () => {} });
+    try {
+      assert.deepEqual(await inProject(root, () => migrate(client)), [migration, "20990101000000_bio.sql"], kind);
+      await (kind === "postgres.js" ? client.unsafe("insert into users (id, name) values (1, 'ada')") : client.query("insert into users (id, name) values (1, 'ada')"));
+      writeFileSync(join(root, "reylo", "migrations", "20990102000000_bio_required.sql"), "alter table users alter column bio set not null;\n");
+      await assert.rejects(inProject(root, () => migrate(client)), (e: Error & { problems?: { code: string; title: string }[] }) => {
+        const [problem] = e.problems ?? [];
+        assert.equal(problem?.code, "rows-break-constraint", `${kind}: ${e.message}`);
+        assert.match(problem!.title, /with nulls in .*users\.bio/, kind);
         return true;
       });
     } finally {
