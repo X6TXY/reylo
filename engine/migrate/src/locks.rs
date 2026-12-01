@@ -1042,8 +1042,21 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
     // The indexes each earlier statement dropped or renamed, as one clause list each, which each table's
     // copy takes as the statement did.
     let mut indexes: BTreeMap<String, Vec<Vec<(String, Option<String>)>>> = BTreeMap::new();
+    // The tables an earlier statement may have dropped or renamed an index of as the copies can't be
+    // told, and whether one may have of any table.
+    let (mut unknown_indexes, mut any_unknown_indexes) = (BTreeSet::new(), false);
     for s in statements {
         if !crate::sql::alters_table(s) {
+            // An index dropped on its own is dropped from the table's copies as `alter table` drops one.
+            let words = words_of(&s.tokens);
+            if words.len() > 1 && words[0] == "DROP" && words[1] == "INDEX" {
+                match &s.tokens[..] {
+                    [_, _, name, on, table, rest @ ..] if on.upper() == "ON" && rest.first().is_none_or(|t| t.text != ".") && crate::sql::gates(&s.text, Dialect::Mysql).is_empty() => {
+                        indexes.entry(unquoted(table).to_lowercase()).or_default().push(vec![(format!("drop index {}", name.text), None)]);
+                    }
+                    _ => any_unknown_indexes = true,
+                }
+            }
             // A trigger leaves its table as it is.
             let trigger = matches!(s.tokens[0].upper().as_str(), "CREATE" | "DROP") && s.tokens.iter().take(8).any(|t| t.upper() == "TRIGGER") && crate::sql::gates(&s.text, Dialect::Mysql).is_empty();
             any_changed |= !crate::sql::locks_tables(s) && !crate::sql::unlocks_tables(s) && !trigger;
@@ -1069,14 +1082,15 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         let copies = copies_rows && !unchecked.contains(&key);
         // A table the file makes or renames.
         let known = is_itself(&key) && there.contains(&key);
-        // Whether the copy took the indexes as the earlier statements left them.
+        let indexed = !any_unknown_indexes && !unknown_indexes.contains(&key);
+        // Whether the copy has the indexes as the earlier statements left them.
         let mut faithful = true;
         let answer = match &read.asks {
             Some(Asks::Nothing) => Some(false),
             _ if !known => None,
             Some(Asks::Unknown) => None,
             Some(Asks::Copy) => copies_rows.then_some(true),
-            Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key)).await {
+            Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
                 Ok(copied) => {
                     faithful = copied;
                     let answer = match db.script(&t.instant).await {
@@ -1114,7 +1128,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             None => match read_text(&s.text, &copy, options) {
                 None => None,
                 Some(Text::Copy) => copies_rows.then_some(true),
-                Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key)).await {
+                Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key), indexed).await {
                     Ok(copied) => {
                         faithful = copied;
                         let answer = match db.script(&tried).await {
@@ -1142,6 +1156,9 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         }
         if !read.indexes.is_empty() {
             indexes.entry(key.clone()).or_default().push(read.indexes.clone());
+        }
+        if read.asks.is_none() {
+            unknown_indexes.insert(key.clone());
         }
         if !(answer == Some(false) && read.neutral) {
             changed.insert(key);
@@ -1192,15 +1209,16 @@ async fn table_id(db: &mut Db, table: &str) -> Option<String> {
 }
 
 /// Makes an empty copy of `table` named `copy`, with its indexes as the earlier statements of the file
-/// that drop or rename them (`changes`, each statement's clauses together) left them. Whether the copy
-/// took them all: where it didn't, it isn't the table, and is made again as the table is.
-async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<(String, Option<String>)>>>) -> Result<bool, Error> {
+/// that drop or rename them (`changes`, each statement's clauses together) left them, where those are
+/// `known`. Whether the copy took them all: where it didn't, it keeps only its primary key, since an
+/// index only adds to what MySQL copies a table for, and the table may no longer have one the copy has.
+async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<(String, Option<String>)>>>, known: bool) -> Result<bool, Error> {
     db.exec(&copy_of(copy, table)).await?;
-    for change in changes.into_iter().flatten() {
+    for change in changes.into_iter().flatten().filter(|_| known) {
         let mut clauses = Vec::new();
         for (clause, index) in change {
             let has = match index {
-                Some(index) if !index.contains('\\') => !db.rows(&format!("select 1 as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and lower(index_name) = lower('{}') limit 1", index.replace('\'', "''"))).await?.is_empty(),
+                Some(index) if !index.contains('\\') => !db.rows(&format!("select 1 as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and non_unique = 0 and lower(index_name) = lower('{}') limit 1", index.replace('\'', "''"))).await?.is_empty(),
                 _ => true,
             };
             if has {
@@ -1208,12 +1226,26 @@ async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Ve
             }
         }
         if !clauses.is_empty() && db.exec(&format!("alter table {copy} {}", clauses.join(", "))).await.is_err() {
-            db.exec(&format!("drop table {copy}")).await?;
-            db.exec(&copy_of(copy, table)).await?;
-            return Ok(false);
+            return strip(db, copy).await;
         }
     }
+    if !known {
+        return strip(db, copy).await;
+    }
     Ok(true)
+}
+
+/// Drops every index of `copy` but its primary key, or the copy where it can't.
+async fn strip(db: &mut Db, copy: &str) -> Result<bool, Error> {
+    let names = db.rows(&format!("select distinct index_name as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and index_name <> 'PRIMARY'")).await?;
+    let drops: Vec<String> = names.iter().map(|r| format!("drop index `{}`", r.text("i").replace('`', "``"))).collect();
+    if !drops.is_empty() {
+        if let Err(e) = db.exec(&format!("alter table {copy} {}", drops.join(", "))).await {
+            db.exec(&format!("drop table {copy}")).await?;
+            return Err(e);
+        }
+    }
+    Ok(false)
 }
 
 /// Makes an empty copy of `table` named `copy`.
@@ -1466,8 +1498,9 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     }
     // The checks the copy names anew are left out of its try: none reads a row, nor keeps the rest from
     // being made instantly. An index's change or a foreign key dropped beside the rest has it made in
-    // place, where a column MySQL stores rebuilds the table.
-    let beside = clauses.iter().any(|&id| keys(id) || innodb && drops_index(id));
+    // place, where a column MySQL stores rebuilds the table; and an index's change is tried in place on
+    // a table whose engine isn't known, since InnoDB makes none instantly.
+    let beside = clauses.iter().any(|&id| keys(id) || (innodb || engine.is_none()) && (drops_index(id) || begins(id, "RENAME", &["INDEX", "KEY"])));
     clauses.retain(|&id| !free_check(id));
     let drops_key = |id: u32| begins(id, "DROP", &["FOREIGN", "CONSTRAINT"]);
     let in_place = algorithm == "INPLACE" && clauses.iter().any(|&id| matches!(words(id)[0].as_str(), "ADD" | "DROP") && !drops_key(id));
@@ -2260,8 +2293,6 @@ mod tests {
             ("alter table t add column n int /*!90000 , lock=none */", ", add column n int"),
             ("alter table t rename column a to b, rename to u", ", rename column a to b"),
             ("alter table m drop check c", ", drop check c"),
-            ("alter table m rename index a to b", ", rename index a to b"),
-            ("alter table m drop index a", ", drop index a"),
             ("alter table m comment 'x'", ", comment 'x'"),
             // A check dropped, or added or altered and not enforced, is left out of the try.
             ("alter table t drop check c, add column n int", ", add column n int"),
@@ -2291,6 +2322,9 @@ mod tests {
             ("alter table t drop index a, add fulltext index f (s)", ", drop index a, add fulltext index f (s)", true),
             ("alter table nokey rename index a to b, add column n int", ", rename index a to b, add column n int", false),
             ("alter table t drop foreign key f, algorithm=inplace, rename column a to b", ", drop foreign key f, rename column a to b", false),
+            // On a table whose engine isn't known, which InnoDB may make an index's change of in place only.
+            ("alter table m rename index a to b", ", rename index a to b", false),
+            ("alter table m drop index a", ", drop index a", false),
             // Without a primary key of its own, the index InnoDB takes as the table's may be the one dropped.
             ("alter table nokey drop index a", ", drop index a", false),
             ("alter table nokey drop key a, comment 'x'", ", drop key a, comment 'x'", false),
