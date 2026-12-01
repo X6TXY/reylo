@@ -779,6 +779,7 @@ What Reylo can't type on MySQL, and what to do instead:
 | A `rows(…)` or `row(…)` member whose name holds a backslash or a double quote, which MySQL would read from another key in some `sql_mode`s: it's an error | Rename the member, and for an insert its column |
 | A query Reylo's parser can't read | None: it keeps MySQL's types, every column can be null, it returns `Row[]`, and its JSON is `Json` |
 | A query MySQL reads otherwise than Reylo's parser, by its `sql_mode` (`count (x)` without `IGNORE_SPACE`, `not` under `HIGH_NOT_PRECEDENCE`) or by a `SET_VAR` hint | None: Reylo keeps MySQL's types, every column can be null, and it has no row counts or JSON shapes |
+| A `rows(…)` or `row(…)` text member read in a non-`utf8mb4` database uses that database's charset. Characters outside it raise an error | Name the charset in the member's type: `b text character set utf8mb4` |
 | A `/*! … */` comment, which MySQL runs as SQL, so it's an error | Write it as plain SQL |
 | `with … insert`, which MySQL 8.4 rejects | Put the `with` after `insert into … (…)`, as in [Bulk inserts](/docs/inference#bulk-inserts) |
 | A chain of more than 2,000 operators, as in `a or b or …` or `union all`, or a query nested past 200 levels | None: Reylo falls back to MySQL's own types, every column can be null, and any number of rows. The query's hover says why |

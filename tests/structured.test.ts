@@ -801,6 +801,64 @@ test("MySQL: a rows table's text compares with a column of any collation, a lite
   }
 });
 
+test("MySQL: in a database of another character set, a rows read compares as that set does and refuses a character it lacks, and a member that names its own set keeps every character", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_rows_latin1");
+  const root = project("mysql2");
+  try {
+    await my.db.query(`alter database \`${new URL(my.url).pathname.slice(1)}\` character set latin1`);
+    await my.db.query("create table t (id bigint primary key, x varchar(32) not null, key (x))");
+    await my.db.query("create table u (id bigint primary key, x varchar(32) character set utf8mb4 collate utf8mb4_0900_ai_ci not null)");
+    await my.db.query("create table w (b text character set utf8mb4)");
+    await my.db.query("insert into t values (1, 'a'), (2, 'é'), (3, 'y'), (4, 'ss'), (5, 'ß')");
+    await my.db.query("insert into u values (1, 'a'), (2, 'é'), (3, '😀'), (4, '😁')");
+    const utf8mb4 = "varchar(32) character set utf8mb4 not null";
+    const cases: [string, Record<string, unknown>, object[]][] = [
+      ["select r.b from :p::rows(b text not null) r", { p: [{ b: "é" }, { b: "x" }] }, [{ b: "é" }, { b: "x" }]],
+      // latin1_swedish_ci pads a trailing space, reads ü as y, and tells ß from ss.
+      ["select t.id from t join :p::rows(x varchar(32) not null) r on r.x = t.x order by t.id", { p: [{ x: "a " }, { x: "ü" }, { x: "ß" }] }, [{ id: 1n }, { id: 3n }, { id: 5n }]],
+      [`select r.b from :p::rows(b ${utf8mb4}) r`, { p: [{ b: "😀" }, { b: "é" }] }, [{ b: "😀" }, { b: "é" }]],
+      [`select u.id from u join :p::rows(x ${utf8mb4}) r on r.x = u.x order by u.id`, { p: [{ x: "é" }, { x: "😀" }] }, [{ id: 2n }, { id: 3n }]],
+      [`select t.id from t join :p::rows(x ${utf8mb4}) r on r.x = t.x order by t.id`, { p: [{ x: "é" }, { x: "😀" }] }, [{ id: 2n }]],
+      [`select r.x from :p::rows(x ${utf8mb4}) r where r.x = :q`, { p: [{ x: "😀" }, { x: "a" }], q: "😀" }, [{ x: "😀" }]],
+    ];
+    let n = 0;
+    for (const [sql, params, want] of cases) {
+      const q = await built(root, my.url, `latin1_${n++}`, sql);
+      assert.deepEqual(plain(await q.run(my.db, params)), want, sql);
+    }
+    // A character latin1 lacks is an error, never a `?`.
+    const lossy = await built(root, my.url, "latin1_lossy", "select r.b from :p::rows(b text not null) r");
+    await assert.rejects(lossy.run(my.db, { p: [{ b: "😀" }] }), (e: { errno?: number }) => e.errno === 3669);
+    const stored = async () => plain((await my.db.query("select hex(b) as h from w order by h"))[0]);
+    const insert = await built(root, my.url, "latin1_insert", "insert into w (b) select r.b from :p::rows(b text character set utf8mb4 not null) r");
+    await insert.run(my.db, { p: [{ b: "😀" }] });
+    // An insert's own rows are stored as the column takes them.
+    const own = await built(root, my.url, "latin1_insert_own", "insert into w :p::rows(b text not null)");
+    await own.run(my.db, { p: [{ b: "😁" }] });
+    assert.deepEqual(await stored(), [{ h: "F09F9880" }, { h: "F09F9881" }]);
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
+test("MySQL: a rows read picks an ENUM's label in the database's collation", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_rows_label_collation");
+  const root = project("mysql2");
+  try {
+    await my.db.query(`alter database \`${new URL(my.url).pathname.slice(1)}\` character set utf8mb4 collate utf8mb4_bin`);
+    await my.db.query("create table w (e enum('a', 'A'))");
+    const read = await built(root, my.url, "label_read", "select r.e from :p::rows(e enum('a', 'A')) r");
+    assert.deepEqual(plain(await read.run(my.db, { p: [{ e: "A" }] })), [{ e: "A" }]);
+    const insert = await built(root, my.url, "label_insert", "insert into w (e) select r.e from :p::rows(e enum('a', 'A')) r");
+    await insert.run(my.db, { p: [{ e: "A" }] });
+    assert.deepEqual(plain((await my.db.query("select hex(e) as e from w"))[0]), [{ e: "41" }]);
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
 test("MySQL: an insert's rows take the row alias written after the column list, which ON DUPLICATE KEY UPDATE reads", { skip: mysqlLive }, async () => {
   const my = await mysqlDatabase("reylo_row_alias");
   const root = project("mysql2");
