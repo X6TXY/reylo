@@ -109,8 +109,8 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
             "ColumnName" if parents[id as usize].is_some_and(|p| kind(tree, p) == "ColumnNameList" && under(tree, &parents, p, "JoinTable")) => {
                 let name = tree.children(id).iter().filter(|&&c| kind(tree, c) == "Identifier").map(|&c| unquote(tree.slice(c))).last().unwrap_or_default();
                 let join = std::iter::successors(Some(id), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "JoinTable").expect("under a JoinTable");
-                let join = operands(tree, &parents, join);
-                if let Some(c) = matches(None, &name).into_iter().find(|c| joins(tree, &parents, join, c)) {
+                let roots = operands(tree, &parents, join);
+                if let Some(c) = matches(None, &name).into_iter().find(|c| joins(tree, &parents, &roots, c)) {
                     out.push(refuse(&c.name));
                 }
             }
@@ -118,8 +118,8 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
             // Judged by its NATURAL, which a join beside an expansion's text may hold where the join
             // itself starts in that text.
             "JoinTable" if tree.children(id).iter().any(|&c| kind(tree, c) == "\"NATURAL\"" && !written(tree.node(c).start as usize)) => {
-                let join = operands(tree, &parents, id);
-                if let Some(c) = columns.iter().find(|c| c.needs == Needs::Collation && joins(tree, &parents, join, c)) {
+                let roots = operands(tree, &parents, id);
+                if let Some(c) = columns.iter().find(|c| c.needs == Needs::Collation && joins(tree, &parents, &roots, c)) {
                     out.push(refuse(&c.name));
                 }
             }
@@ -392,28 +392,32 @@ fn projected(tree: &Tree, parents: &[Option<NodeId>], field: NodeId) -> bool {
 }
 
 /// The node `id` only wraps, down a chain of nodes with one child each.
-/// The join whose tables a join's USING or NATURAL compares. The grammar nests the joins after a join
-/// with no ON or USING of its own in its right operand, `a JOIN (b JOIN c USING (v) JOIN d USING (x))`,
-/// which MySQL reads as `((a JOIN b) JOIN c USING (v)) JOIN d USING (x)`, so the operands of a join at
-/// the left end of that right operand reach out to the bare join's.
-fn operands(tree: &Tree, parents: &[Option<NodeId>], join: NodeId) -> NodeId {
-    let (mut scope, mut at) = (join, join);
+/// The subtrees holding the tables a join's USING or NATURAL compares: the join's own, and the left
+/// operand of each join MySQL reads it under. The grammar nests the joins after a join with no ON or
+/// USING of its own in its right operand, `a JOIN (b JOIN c USING (v) JOIN d USING (x))`, which MySQL
+/// reads as `((a JOIN b) JOIN c USING (v)) JOIN d USING (x)`, so `a` is an operand of `USING (v)` and
+/// `d` is not.
+fn operands(tree: &Tree, parents: &[Option<NodeId>], join: NodeId) -> Vec<NodeId> {
+    let (mut roots, mut at) = (vec![join], join);
     while let Some((r, outer)) = parents[at as usize].filter(|&r| kind(tree, r) == "TableRef").and_then(|r| parents[r as usize].filter(|&o| kind(tree, o) == "JoinTable").map(|o| (r, o))) {
         match tree.children(outer) {
-            // The left operand of a join: still the left end of whatever holds that join.
+            // The left operand of a later join, whose own operands are no part of this one.
             [left, ..] if *left == r => at = outer,
-            [_, op, right] if *right == r && matches!(kind(tree, *op), "CrossOpt" | "\"STRAIGHT_JOIN\"") => (scope, at) = (outer, outer),
+            [left, op, right] if *right == r && matches!(kind(tree, *op), "CrossOpt" | "\"STRAIGHT_JOIN\"") => {
+                roots.push(*left);
+                at = outer;
+            }
             _ => break,
         }
     }
-    scope
+    roots
 }
 
 /// Whether a JSON_TABLE's columns are among those a join's tables give it: the JSON_TABLE is one of
 /// its tables, not one a derived table or a subquery in them reads.
-fn joins(tree: &Tree, parents: &[Option<NodeId>], join: NodeId, c: &Column) -> bool {
-    let select = std::iter::successors(Some(join), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "SelectStmt");
-    c.select == select && descendants(tree, join).any(|n| n == c.table)
+fn joins(tree: &Tree, parents: &[Option<NodeId>], roots: &[NodeId], c: &Column) -> bool {
+    let select = std::iter::successors(Some(roots[0]), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "SelectStmt");
+    c.select == select && roots.iter().any(|&root| descendants(tree, root).any(|n| n == c.table))
 }
 
 fn collapse(tree: &Tree, id: NodeId) -> NodeId {
@@ -604,6 +608,9 @@ mod tests {
         // are judged in that query.
         assert_eq!(refused("select 1 from (select 1 as id from # j) as d join u join w using (v)"), Vec::<String>::new());
         assert_eq!(refused("select 1 from (select j.n from # j) as d natural join u"), Vec::<String>::new());
+        // A later join's tables are no operands of an earlier USING or NATURAL.
+        assert_eq!(refused("select 1 from a join b join c using (v) join # j on true"), Vec::<String>::new());
+        assert_eq!(refused("select 1 from a join b natural join c join # j on true"), Vec::<String>::new());
         // A field that reads no name goes by its text, which a bare ORDER BY name may mean.
         assert_eq!(refused("select (j.v) from # j order by x"), ["v"]);
         assert_eq!(refused("select (j.v) = 'a' from # j"), ["v"]);
