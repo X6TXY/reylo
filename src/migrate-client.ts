@@ -67,12 +67,18 @@ function parsed(url: unknown): { user: string; host: string; port: string; datab
 
 /** pg's message, with its detail and hint after it, as the command line writes Postgres's errors. */
 function pgFailure(e: unknown): HostFailure {
-  const err = e as { message?: string; detail?: string; hint?: string; code?: string };
+  const err = e as Record<string, unknown> & { message?: string; detail?: string; hint?: string; code?: string };
   let message = String(err.message ?? e);
   if (err.detail) message = `${message} (${err.detail})`;
   // The server's hint is often the way out, which a platform's own refusals give too.
   if (err.hint) message = `${message}. ${err.hint}`;
-  return new HostFailure(message, typeof err.code === "string" ? err.code : undefined);
+  // The objects it names: pg's error calls them `constraint` and the rest, postgres.js's `constraint_name`.
+  const field = (name: string) => {
+    const v = err[name] ?? err[`${name}_name`];
+    return typeof v === "string" && v !== "" ? v : undefined;
+  };
+  const fields = { constraint: field("constraint"), schema: field("schema"), table: field("table"), column: field("column") };
+  return new HostFailure(message, typeof err.code === "string" ? err.code : undefined, Object.values(fields).some((v) => v !== undefined) ? fields : undefined);
 }
 
 

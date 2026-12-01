@@ -454,3 +454,32 @@ test("migrate(client) refuses a mysql2 connection inside a transaction the app o
     await dev.drop();
   }
 });
+
+// A migration that fails on rows the table already holds says which constraint they break, with the
+// query that lists them, on the app's client as on the command line's.
+test("migrate(client) reports a migration's constraint broken by rows the table holds, as reylo migrate deploy does", { skip: pgLive || mysqlLive }, async () => {
+  const pg = driver("pg");
+  const postgres = driver("postgres");
+  const mysql = driver("mysql2/promise");
+  for (const kind of ["pool", "postgres.js", "mysql2"] as const) {
+    const make = kind === "mysql2" ? mysqlDatabase : postgresDatabase;
+    const dev = await make(`mclient_dev13_${kind.replace(".", "")}`);
+    const { root, migration } = project(dev.url);
+    rmSync(join(root, "reylo", "reylo.lock"));
+    const db = await make(`mclient_broke_${kind.replace(".", "")}`);
+    const client = kind === "pool" ? new pg.Pool({ connectionString: db.url }) : kind === "postgres.js" ? postgres(db.url, { max: 1, onnotice: () => {} }) : mysql.createPool(db.url);
+    try {
+      assert.deepEqual(await inProject(root, () => migrate(client)), [migration], kind);
+      await (kind === "postgres.js" ? client.unsafe("insert into users values (1, 'a long name')") : client.query("insert into users values (1, 'a long name')"));
+      writeFileSync(join(root, "reylo", "migrations", "20990101000000_short.sql"), "alter table users add constraint name_short check (char_length(name) < 3);\n");
+      await assert.rejects(inProject(root, () => migrate(client)), (e: Error & { problems?: { code: string }[] }) => {
+        assert.deepEqual((e.problems ?? []).map((p) => p.code), ["rows-break-constraint"], `${kind}: ${e.message}`);
+        return true;
+      });
+    } finally {
+      await closed(client);
+      await db.drop();
+      await dev.drop();
+    }
+  }
+});

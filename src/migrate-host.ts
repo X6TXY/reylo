@@ -26,11 +26,17 @@ export interface HostConnection {
 /** A failure the connection gives the deploy, with the server's code where it gave one (a SQLSTATE, a MySQL error number). */
 export class HostFailure extends Error {
   readonly code: string | undefined;
-  constructor(message: string, code?: string) {
+  /** On Postgres, the objects the error names, by which the deploy tells which constraint a row broke. */
+  readonly fields: ErrorFields | undefined;
+  constructor(message: string, code?: string, fields?: ErrorFields) {
     super(message);
     this.code = code;
+    this.fields = fields;
   }
 }
+
+/** The objects a Postgres error names, as the server gave them. */
+export type ErrorFields = { constraint?: string | undefined; schema?: string | undefined; table?: string | undefined; column?: string | undefined };
 
 /** The project's files a deploy reads: each entry of its migrations directory with its text, its lock and its schema.sql, and whether the lock's name before 0.8.0 is beside them, which the deploy refuses. */
 export type DeployFiles = { files: [name: string, text: string][]; lock?: string | undefined; schema?: string | undefined; oldLock?: boolean | undefined; exclude?: unknown };
@@ -174,7 +180,7 @@ export async function runOnHost(connection: HostConnection, files: DeployFiles, 
         else if (request.op === "sleep") answer = (await new Promise<void>((done) => setTimeout(done, request.ms)), {});
         else answer = { error: `reylo: the deploy asked for ${request.op}, which this reylo doesn't answer` };
       } catch (e) {
-        answer = { error: e instanceof Error ? e.message : String(e), ...(e instanceof HostFailure && e.code !== undefined && { code: e.code }) };
+        answer = { error: e instanceof Error ? e.message : String(e), ...(e instanceof HostFailure && { ...(e.code !== undefined && { code: e.code }), ...e.fields }) };
       }
       call(() => x.reylo_answer(handle, ...put(JSON.stringify(answer))));
     }
