@@ -1,9 +1,10 @@
 //! `reylo lsp`: a language server for `.sql` files, over standard input and output.
 //!
-//! Syntax errors come from the dialect's tree on every edit. Once the text has been still for a moment, a file of one statement is analyzed on the project's database, as `reylo analyze` analyzes it, for its diagnostics and the types hover shows. Completion and go-to-definition read the statement's tokens, the database's columns and the `CREATE TABLE`s under the project's `reylo/` directory.
+//! Syntax errors come from the dialect's tree on every edit. Once the text has been still for a moment, a file of one statement is analyzed on the project's database, as `reylo analyze` analyzes it, for its diagnostics and the types hover shows. A table's columns are read from the catalog, then their types from the engine, as a statement that selects them all, so that a column reads the same in every hover ([`declared`]). Completion and go-to-definition read the statement's tokens, the database's columns and the `CREATE TABLE`s under the project's `reylo/` directory.
 //!
 //! Everything that can wait runs off the message loop, each on a thread of its own: finding a project (its URL may run a command), analyzing a statement, and reading the schema. So a locked table or a silent server never holds up the editor, and requests are answered from what was last read.
 
+mod declared;
 pub(crate) mod reading;
 
 use crate::analyze::{untyped_params, Session};
@@ -11,6 +12,7 @@ use reading::{catalog_key, created_tables, for_grammar, items, key, output_colum
 use reylo_engine::project::{self, Project};
 use reylo_engine::Failure;
 use reylo_engine_core::api::Analysis;
+use reylo_engine_core::types::{Slot, Type};
 use reylo_migrate::db::Db;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -201,8 +203,10 @@ struct Table {
 struct Column {
     name: String,
     key: String,
-    ty: String,
-    nullable: bool,
+    /// What the catalog says of its type and whether it holds NULL, which tells a table that changed from one that didn't.
+    catalog: String,
+    /// Its type, as the engine reads the column; none until the engine has, or where it can't.
+    ty: Option<Slot>,
 }
 
 /// What the locating thread is asked.
@@ -233,6 +237,8 @@ enum Event {
     Located { uri: String, place: Option<(PathBuf, Dialect)>, database_moved: bool },
     Analyzed { uri: String, text: String, epoch: u64, analysis: Option<Box<Analysis>>, found: Vec<Value> },
     Read { place: PathBuf, tables: Vec<Table>, reserved: Vec<String> },
+    /// The types the engine read of one table's columns, by name, in order.
+    Typed { place: PathBuf, schema: String, table: String, columns: Vec<(String, Option<Slot>)> },
     Created { place: PathBuf, created: Vec<(PathBuf, Created)> },
     /// The database didn't answer; what needs it is tried again later.
     /// A database failed. `lost`: not only a wait for a lock, so the URL may be worth reading again.
@@ -435,6 +441,10 @@ struct ReadPlace {
     db: Option<Db>,
     /// A SQLite file, read as an analysis reads it.
     file: Option<reylo_engine::sqlite::ReadableFile>,
+    /// A session of the engine's, which reads each table's columns as a statement that selects them would.
+    session: Option<Session>,
+    /// The types the engine read of each table, by its schema and name, with the [`signature`](table_signature) of the table they were read for.
+    typed: HashMap<(String, String), (String, Vec<Option<Slot>>)>,
 }
 
 struct Reader {
@@ -448,9 +458,10 @@ impl Reader {
         while let Ok(job) = queue.recv() {
             match job {
                 ReadJob::Register { place, dialect, database, base } => {
-                    let db = self.places.remove(&place).filter(|p| p.database == database).and_then(|p| p.db);
+                    let kept = self.places.remove(&place).filter(|p| p.database == database);
+                    let (db, session, typed) = kept.map_or((None, None, HashMap::new()), |p| (p.db, p.session, p.typed));
                     let file = database.as_ref().filter(|(_, name)| *name == "sqlite").and_then(|(url, _)| project::sqlite_path(url, &base).ok()).map(|path| reylo_engine::sqlite::ReadableFile::new(&path));
-                    self.places.insert(place, ReadPlace { dialect, database, base, db, file });
+                    self.places.insert(place, ReadPlace { dialect, database, base, db, file, session, typed });
                 }
                 ReadJob::Schema { place } => self.read(&runtime, place),
             }
@@ -498,14 +509,82 @@ impl Reader {
         }
         let mut tables: Vec<Table> = Vec::new();
         for r in rows {
-            let column = Column { name: r.text("c").to_string(), key: catalog_key(dialect, r.text("c")), ty: r.text("ty").to_string(), nullable: r.text("nn") != "1" };
+            let column = Column { name: r.text("c").to_string(), key: catalog_key(dialect, r.text("c")), catalog: format!("{} {}", r.text("ty"), r.text("nn")), ty: None };
             match tables.last_mut().filter(|t| t.schema == r.text("s") && t.name == r.text("t")) {
                 Some(table) => table.columns.push(column),
                 None => tables.push(Table { schema: r.text("s").to_string(), rank: r.text("sp").parse().ok(), name: r.text("t").to_string(), key: catalog_key(dialect, r.text("t")), columns: vec![column] }),
             }
         }
+        // A table unchanged since the engine read it keeps the types it read; the rest are read once the names are sent.
+        place.typed.retain(|(schema, name), _| tables.iter().any(|t| t.schema == *schema && t.name == *name));
+        let mut untyped = Vec::new();
+        for table in &mut tables {
+            match place.typed.get(&(table.schema.clone(), table.name.clone())).filter(|(signature, _)| *signature == table_signature(table)) {
+                Some((_, types)) => table.columns.iter_mut().zip(types).for_each(|(c, ty)| c.ty = ty.clone()),
+                None => untyped.push(table.clone()),
+            }
+        }
+        // The tables a statement names alone first.
+        untyped.sort_by_key(|t| t.rank.is_none());
         let reserved = reserved.iter().map(|r| r.text("w").to_ascii_lowercase()).collect();
-        let _ = self.events.send(Event::Read { place: key, tables, reserved });
+        let _ = self.events.send(Event::Read { place: key.clone(), tables, reserved });
+        type_tables(runtime, &self.events, &key, place, name, &url, &untyped);
+        if name == "sqlite" {
+            place.session = None;
+        }
+    }
+}
+
+/// What the catalog says of a table's columns, which the types the engine read of it stand for.
+fn table_signature(table: &Table) -> String {
+    table.columns.iter().map(|c| format!("{}\0{}", c.name, c.catalog)).collect::<Vec<_>>().join("\n")
+}
+
+/// Has the engine read each table's columns as a statement that selects them all, so that a table column's type is the one a statement that reads it shows, and sends each table's to the main thread as it's read. A table the engine can't read keeps its columns' names alone until it changes.
+fn type_tables(runtime: &tokio::runtime::Runtime, events: &Sender<Event>, key: &Path, place: &mut ReadPlace, name: &'static str, url: &str, tables: &[Table]) {
+    let mut fresh = false;
+    for table in tables {
+        if place.session.is_none() {
+            let base = place.base.clone();
+            let opened = runtime.block_on(async {
+                tokio::time::timeout(TIMEOUT, async {
+                    let mut session = Session::open(name, url, &base).await.map_err(|e| e.to_string())?;
+                    session.for_an_editor(LOCK_WAIT_SECONDS).await?;
+                    Ok::<_, String>(session)
+                })
+                .await
+            });
+            let Ok(Ok(session)) = opened else { return };
+            place.session = Some(session);
+            fresh = true;
+        }
+        let session = place.session.as_mut().expect("opened above");
+        // What the session remembers of the schema may be what changed.
+        if !fresh {
+            session.forget();
+            fresh = true;
+        }
+        let columns: Vec<String> = table.columns.iter().map(|c| always_quoted(place.dialect, &c.name)).collect();
+        // Only Postgres lists more than the connection's own schema, and MySQL's engine follows an ENUM's labels only to a table named alone.
+        let from = match place.dialect {
+            Dialect::Postgres => format!("{}.{}", always_quoted(place.dialect, &table.schema), always_quoted(place.dialect, &table.name)),
+            _ => always_quoted(place.dialect, &table.name),
+        };
+        let sql = format!("select {} from {from}", columns.join(", "));
+        let types: Vec<Option<Slot>> = match runtime.block_on(async { tokio::time::timeout(TIMEOUT, session.analyze(&sql)).await }) {
+            Ok(Ok(analysis)) if analysis.columns.len() == table.columns.len() => analysis.columns.into_iter().map(|c| Some(Slot::new(c.ty, c.nullable))).collect(),
+            Ok(Ok(_)) | Ok(Err(Failure::Error(_))) => vec![None; table.columns.len()],
+            // A wait for another session's lock says nothing of the table: the next read asks again.
+            Ok(Err(Failure::Locked(_))) => continue,
+            // The connection is gone, or the server stopped answering: the next read opens another.
+            _ => {
+                place.session = None;
+                return;
+            }
+        };
+        place.typed.insert((table.schema.clone(), table.name.clone()), (table_signature(table), types.clone()));
+        let columns = table.columns.iter().map(|c| c.name.clone()).zip(types).collect();
+        let _ = events.send(Event::Typed { place: key.to_path_buf(), schema: table.schema.clone(), table: table.name.clone(), columns });
     }
 }
 
@@ -808,6 +887,13 @@ impl Server {
                     for uri in mine {
                         self.pending.insert(uri, now);
                     }
+                }
+            }
+            Event::Typed { place, schema, table, columns } => {
+                let Some(known) = self.places.get_mut(&place) else { return };
+                let same = |t: &&mut Table| t.schema == schema && t.name == table && t.columns.len() == columns.len() && t.columns.iter().zip(&columns).all(|(c, (name, _))| c.name == *name);
+                if let Some(t) = known.tables.iter_mut().find(same) {
+                    t.columns.iter_mut().zip(columns).for_each(|(c, (_, ty))| c.ty = ty);
                 }
             }
             Event::Created { place, created } => {
@@ -1330,7 +1416,7 @@ fn complete_source(place: &Place, names: &Scopes, at: usize, source: &Source, it
                 }
             }
             if let Some(table) = find_table(place, source.schema.as_deref(), &source.key) {
-                items.extend(table.columns.iter().map(|c| column_item(place, &c.name, &c.key, format!("{}.{} {}", table.name, c.name, type_label(c)))));
+                items.extend(table.columns.iter().map(|c| column_item(place, &c.name, &c.key, format!("{}.{}", table.name, column_line(place.dialect, c)))));
             }
         }
     }
@@ -1367,6 +1453,11 @@ fn quoted(place: &Place, name: &str) -> String {
     if first && rest && !place.reserved.contains(&name.to_ascii_lowercase()) && !RESERVED.iter().any(|w| w.eq_ignore_ascii_case(name)) {
         return name.to_string();
     }
+    always_quoted(dialect, name)
+}
+
+/// A name in the dialect's quotes, which read it as written whatever it is.
+fn always_quoted(dialect: Dialect, name: &str) -> String {
     match dialect {
         Dialect::Mysql => format!("`{}`", name.replace('`', "``")),
         // ClickHouse reads a backslash in backquotes as an escape, as it does in a string.
@@ -1403,11 +1494,19 @@ fn range(text: &str, lines: &Lines, start: usize, end: usize) -> Value {
 }
 
 fn diagnostic(text: &str, lines: &Lines, start: usize, end: usize, message: &str, code: Option<&str>) -> Value {
+    let message = code.map_or(message, |code| without_code(message, code));
     let mut out = json!({ "range": range(text, lines, start, end), "severity": 1, "source": "reylo", "message": message });
     if let Some(code) = code {
         out["code"] = json!(code);
     }
     out
+}
+
+/// A database's message without the code it ends with, which an editor shows beside it from the diagnostic's `code`: Postgres's SQLSTATE (`(42703)`), and the name MySQL and ClickHouse give their error numbers (`(ER_BAD_FIELD_ERROR)`, `(UNKNOWN_IDENTIFIER)`). A command line, which has no place for the code, keeps it.
+fn without_code<'m>(message: &'m str, code: &str) -> &'m str {
+    let Some((head, last)) = message.strip_suffix(')').and_then(|m| m.rsplit_once(" (")) else { return message };
+    let named = last.len() > 2 && last.starts_with(|c: char| c.is_ascii_uppercase()) && last.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if last == code || named { head.trim_end() } else { message }
 }
 
 /// The table a name reaches: in its schema, or the first on the search path.
@@ -1427,12 +1526,16 @@ fn qualified(table: &Table) -> String {
     }
 }
 
-fn type_label(c: &Column) -> String {
-    format!("{}{}", c.ty, if c.nullable { "?" } else { "" })
+/// A table column's name, then its type where the engine has read it.
+fn column_line(dialect: Dialect, c: &Column) -> String {
+    match &c.ty {
+        Some(slot) => format!("{} {}", c.name, declared::slot(dialect, &slot.ty, slot.nullable)),
+        None => c.name.clone(),
+    }
 }
 
-fn table_markdown(table: &Table) -> String {
-    let lines: Vec<String> = table.columns.iter().map(|c| format!("  {} {}", c.name, type_label(c))).collect();
+fn table_markdown(dialect: Dialect, table: &Table) -> String {
+    let lines: Vec<String> = table.columns.iter().map(|c| format!("  {}", column_line(dialect, c))).collect();
     format!("```sql\n{} (\n{}\n)\n```", qualified(table), lines.join(",\n"))
 }
 
@@ -1465,7 +1568,7 @@ fn column_markdown(place: &Place, names: &Scopes, at: usize, source: &Source, wo
                 }
             }
             let table = find_table(place, source.schema.as_deref(), &source.key)?;
-            table.columns.iter().find(|c| c.key == word).map(|c| format!("```sql\n{}.{} {}\n```{result}", qualified(table), c.name, type_label(c)))
+            table.columns.iter().find(|c| c.key == word).map(|c| format!("```sql\n{}.{}\n```{result}", qualified(table), column_line(place.dialect, c)))
         }
     }
 }
@@ -1482,7 +1585,7 @@ fn source_markdown(place: &Place, names: &Scopes, at: usize, source: &Source) ->
                     return Some(list(&cte.name, &cte.columns));
                 }
             }
-            find_table(place, source.schema.as_deref(), &source.key).map(table_markdown)
+            find_table(place, source.schema.as_deref(), &source.key).map(|t| table_markdown(place.dialect, t))
         }
     }
 }
@@ -1490,17 +1593,17 @@ fn source_markdown(place: &Place, names: &Scopes, at: usize, source: &Source) ->
 /// What hover says of the token at `at` of the statement `stmt`.
 fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names: &Scopes, at: usize) -> Option<String> {
     let t = stmt[at];
-    let field = |name: &str, ty: String, nullable: bool| format!("{name}: {ty}{}", if nullable { "?" } else { "" });
+    let field = |name: &str, ty: &Type, nullable: bool| format!("{name}: {}", declared::slot(place.dialect, ty, nullable));
     if t.class == Class::Variable {
         let bare = t.text.trim_start_matches([':', '$', '@', '?']);
         let p = analysis?.params.iter().find(|p| p.name == bare)?;
-        return Some(format!("```sql\n{}\n```", field(t.text, p.ty.short(), p.nullable)));
+        return Some(format!("```sql\n{}\n```", field(t.text, &p.ty, p.nullable)));
     }
     if at == 0 && t.class == Class::Word {
         let a = analysis?;
         let mut lines = vec![format!("-- {} ({})", t.text.to_ascii_uppercase(), a.cardinality.as_str().replace('_', " "))];
-        lines.extend(a.params.iter().map(|p| format!("-- param {}", field(&p.name, p.ty.short(), p.nullable))));
-        lines.extend(a.columns.iter().map(|c| field(&c.name, c.ty.short(), c.nullable)));
+        lines.extend(a.params.iter().map(|p| format!("-- param {}", field(&p.name, &p.ty, p.nullable))));
+        lines.extend(a.columns.iter().map(|c| field(&c.name, &c.ty, c.nullable)));
         return Some(format!("```sql\n{}\n```", lines.join("\n")));
     }
     if !t.is_name() || (t.class == Class::Word && t.is_any(RESERVED)) {
@@ -1514,7 +1617,7 @@ fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names:
         let (from, to) = select_list(stmt)?;
         (items(stmt, from, to).len() == a.columns.len()).then(|| a.columns.get(k)).flatten()
     });
-    let result = output.map(|c| format!("\n\nIn this result: `{}`", field(&c.name, c.ty.short(), c.nullable))).unwrap_or_default();
+    let result = output.map(|c| format!("\n\nIn this result: `{}`", field(&c.name, &c.ty, c.nullable))).unwrap_or_default();
     let qualifier = at.checked_sub(2).filter(|q| stmt[q + 1].is_punct(".") && stmt[*q].is_name()).map(|q| key(dialect, &stmt[q]));
     // A table reference, at its name or its alias.
     if let Some(s) = names.source_at(t.at()) {
@@ -1538,7 +1641,7 @@ fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names:
             return Some(found.join("\n\n"));
         }
     }
-    output.map(|c| format!("```sql\n{}\n```", field(&c.name, c.ty.short(), c.nullable)))
+    output.map(|c| format!("```sql\n{}\n```", field(&c.name, &c.ty, c.nullable)))
 }
 
 #[cfg(test)]
@@ -1597,6 +1700,16 @@ mod tests {
         assert_eq!(path, PathBuf::from("/tmp/a b/café.sql"));
         assert_eq!(uri_of(&path), "file:///tmp/a%20b/caf%C3%A9.sql");
         assert_eq!(path_of("untitled:Untitled-1"), None);
+    }
+
+    #[test]
+    fn a_diagnostic_leaves_its_code_to_the_code_field() {
+        assert_eq!(without_code("column u.nmae does not exist (42703)", "42703"), "column u.nmae does not exist");
+        assert_eq!(without_code("Unknown column 'nmae' in 'field list' (ER_BAD_FIELD_ERROR)", "1054"), "Unknown column 'nmae' in 'field list'");
+        assert_eq!(without_code("Unknown expression identifier `nmae` in scope SELECT nmae FROM users. (UNKNOWN_IDENTIFIER)", "47"), "Unknown expression identifier `nmae` in scope SELECT nmae FROM users.");
+        // Parentheses that name no code stay.
+        assert_eq!(without_code("syntax error at or near \")\" (at the end)", "42601"), "syntax error at or near \")\" (at the end)");
+        assert_eq!(without_code("function f(integer) does not exist (x)", "42883"), "function f(integer) does not exist (x)");
     }
 
     #[test]

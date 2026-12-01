@@ -14,15 +14,19 @@ struct Project(PathBuf);
 
 impl Project {
     fn new(name: &str) -> Project {
+        Project::with(name, SCHEMA)
+    }
+
+    fn with(name: &str, schema: &str) -> Project {
         let dir = std::env::temp_dir().join(format!("reylo-lsp-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("reylo")).unwrap();
         std::fs::write(dir.join("package.json"), "{}").unwrap();
         std::fs::write(dir.join(".env"), "DATABASE_URL=file:./app.db\n").unwrap();
-        std::fs::write(dir.join("reylo/schema.sql"), SCHEMA).unwrap();
+        std::fs::write(dir.join("reylo/schema.sql"), schema).unwrap();
         // An empty file is an empty SQLite database, which `reylo run` writes to.
         std::fs::write(dir.join("app.db"), "").unwrap();
-        let made = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", SCHEMA]).current_dir(&dir).env_remove("DATABASE_URL").output().unwrap();
+        let made = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", schema]).current_dir(&dir).env_remove("DATABASE_URL").output().unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         Project(dir)
     }
@@ -169,6 +173,32 @@ impl Client {
         }
     }
 
+    /// Hover at `needle` once what it says passes `ready`, which the analysis and the engine's read of the tables come before.
+    fn hover_until(&mut self, uri: &str, text: &str, needle: &str, ready: impl Fn(&str) -> bool) -> String {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let answer = self.at("textDocument/hover", uri, text, needle, false);
+            let value = answer["contents"]["value"].as_str().unwrap_or("").to_string();
+            if ready(&value) || Instant::now() > until {
+                return value;
+            }
+            let _ = self.receive(Instant::now() + Duration::from_millis(100));
+        }
+    }
+
+    /// Each column of `table` as its hover and the hover of a statement that selects them all read it: the same type, in the same order.
+    fn agree(&mut self, uri: &str, table: &str) -> Vec<(String, String)> {
+        let text = format!("select * from {table}\n");
+        self.change(uri, 100, &text);
+        let typed = |v: &str| v.lines().filter(|l| l.starts_with("  ")).count() > 0 && v.lines().filter(|l| l.starts_with("  ")).all(|l| l.trim().contains(' '));
+        let listed = self.hover_until(uri, &text, table, typed);
+        let from_table: Vec<(String, String)> = listed.lines().filter(|l| l.starts_with("  ")).map(|l| l.trim().trim_end_matches(',').split_once(' ').map(|(n, t)| (n.to_string(), t.to_string())).unwrap_or_else(|| panic!("an untyped column: {listed}"))).collect();
+        let summary = self.hover_until(uri, &text, "select", |v| v.contains("-- SELECT"));
+        let from_statement: Vec<(String, String)> = sql_lines(&summary).filter(|l| !l.starts_with("--")).map(|l| l.split_once(": ").map(|(n, t)| (n.to_string(), t.to_string())).unwrap()).collect();
+        assert_eq!(from_table, from_statement, "{listed}\n{summary}");
+        from_table
+    }
+
     fn finish(mut self) {
         self.request("shutdown", Value::Null);
         self.notify("exit", Value::Null);
@@ -185,6 +215,16 @@ impl Client {
     }
 }
 
+/// The lines of a hover's SQL block.
+fn sql_lines(hover: &str) -> impl Iterator<Item = &str> {
+    hover.lines().filter(|l| !l.starts_with("```"))
+}
+
+/// What a hover's SQL block says, without its fences.
+fn sql_of(hover: &str) -> String {
+    sql_lines(hover).collect::<Vec<_>>().join("\n")
+}
+
 fn labels(answer: &Value) -> Vec<String> {
     answer["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_string()).collect()
 }
@@ -196,11 +236,11 @@ fn an_editor_gets_types_completion_jumps_and_errors() {
     let uri = project.uri("q.sql");
     client.open(&uri, QUERY);
 
-    let body = client.hover(&uri, QUERY, "body");
-    assert!(body.contains("posts.body TEXT?") && body.contains("In this result"), "{body}");
+    let body = client.hover_until(&uri, QUERY, "body", |v| v.contains("posts.body TEXT"));
+    assert!(body.contains("posts.body TEXT?") && body.contains("In this result: `body: TEXT?`"), "{body}");
     let summary = client.hover(&uri, QUERY, "select");
-    assert!(summary.contains("SELECT (many)") && summary.contains("param id: int64"), "{summary}");
-    assert!(client.hover(&uri, QUERY, ":id").contains(":id: int64"));
+    assert_eq!(sql_of(&summary), "-- SELECT (many)\n-- param id: INTEGER\nid: INTEGER\nname: TEXT\nbody: TEXT?", "{summary}");
+    assert!(client.hover(&uri, QUERY, ":id").contains(":id: INTEGER"));
 
     let definition = client.at("textDocument/definition", &uri, QUERY, "users", false);
     assert!(definition["uri"].as_str().unwrap().ends_with("reylo/schema.sql"), "{definition}");
@@ -397,8 +437,12 @@ fn an_editor_gets_types_completion_and_errors_on_clickhouse() {
     };
     assert!(summary.contains("SELECT (at most one)") && summary.contains("id: UInt64"), "{summary}");
 
+    let table = client.hover_until(&uri, query, "users", |v| v.contains("id UInt64"));
+    assert_eq!(sql_of(&table), "users (\n  id UInt64,\n  name String,\n  nick String?\n)", "{table}");
+
     client.change(&uri, 2, "SELECT nope FROM users");
-    client.wait_for(&uri, "nope");
+    let found = client.wait_for(&uri, "nope");
+    assert!(found[0]["code"].is_string() && !found[0]["message"].as_str().unwrap().ends_with(')'), "{found}");
 
     let typing = "SELECT u. FROM users u";
     client.change(&uri, 3, typing);
@@ -470,4 +514,93 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     assert!(client.diagnostics.iter().filter(|(u, _)| *u == uri).all(|(_, d)| d.as_array().unwrap().is_empty()), "{:?}", client.diagnostics);
     client.finish();
     run_in(&project.0, &format!("drop table {table}"));
+}
+
+/// A table's hover and a statement's read each column alike, as its declaration names it, and a JSON value the statement builds keeps its shape.
+#[test]
+fn a_column_reads_as_declared_in_every_hover_on_sqlite() {
+    let schema = "create table items (id integer primary key, name varchar(255) not null, price numeric(10,2), note text, data blob);\n";
+    let project = Project::with("declared", schema);
+    let mut client = Client::start(&project.0);
+    let uri = project.uri("q.sql");
+    client.open(&uri, "select 1\n");
+    let columns = client.agree(&uri, "items");
+    let expected: Vec<(String, String)> = [("id", "INTEGER"), ("name", "varchar(255)"), ("price", "numeric(10,2)?"), ("note", "TEXT?"), ("data", "BLOB?")].iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+    assert_eq!(columns, expected);
+
+    let built = "select json_object('id', id, 'note', note) as doc, upper(note) as loud from items\n";
+    client.change(&uri, 200, built);
+    let summary = client.hover_until(&uri, built, "select", |v| v.contains("doc:"));
+    let lines: Vec<&str> = sql_lines(&summary).collect();
+    assert!(lines.iter().any(|l| l.starts_with("doc: json {") && l.contains("id: INTEGER") && l.contains("note: TEXT?")), "{summary}");
+    assert!(lines.contains(&"loud: TEXT?"), "{summary}");
+    assert!(!summary.contains("UTF-8") && !summary.contains("ill-formed"), "{summary}");
+    client.finish();
+}
+
+/// A project whose database is the server at `url`, for a test that skips without one.
+fn server_project(name: &str, url: &str) -> Project {
+    let dir = std::env::temp_dir().join(format!("reylo-lsp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("reylo")).unwrap();
+    std::fs::write(dir.join("package.json"), "{}").unwrap();
+    std::fs::write(dir.join(".env"), format!("DATABASE_URL={url}\n")).unwrap();
+    Project(dir)
+}
+
+/// On Postgres, the server `REYLO_TEST_PG` names: the hovers read each type as a declaration writes it, alike in a table and a statement, and a database error's message leaves its SQLSTATE to the diagnostic's code. Skipped without one.
+#[test]
+fn a_column_reads_as_declared_in_every_hover_on_postgres() {
+    let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
+    let project = server_project("declared-pg", &url);
+    let (users, posts) = (format!("lsp_users_{}", std::process::id()), format!("lsp_posts_{}", std::process::id()));
+    run_in(&project.0, &format!("drop table if exists {posts}; drop table if exists {users}; create table {users} (id integer primary key, name text not null); create table {posts} (id integer primary key, author_id integer not null references {users}(id), title text not null, body text, published_at timestamptz, code varchar(255), price numeric(10,2), at timestamp(3), tags text[])"));
+    let mut client = Client::start(&project.0);
+    let uri = project.uri("q.sql");
+    let query = format!("select u.id, u.name, p.title, p.published_at\nfrom {users} u\nleft join {posts} p on p.author_id = u.id\nwhere u.id = :id\n");
+    client.open(&uri, &query);
+    let summary = client.hover_until(&uri, &query, "select", |v| v.contains("-- SELECT"));
+    assert_eq!(sql_of(&summary), "-- SELECT (many)\n-- param id: int4\nid: int4\nname: text\ntitle: text?\npublished_at: timestamptz?", "{summary}");
+    let table = client.hover_until(&uri, &query, &posts, |v| v.contains("title text"));
+    assert_eq!(sql_of(&table), format!("{posts} (\n  id int4,\n  author_id int4,\n  title text,\n  body text?,\n  published_at timestamptz?,\n  code varchar(255)?,\n  price numeric(10,2)?,\n  at timestamp(3)?,\n  tags text?[]?\n)"), "{table}");
+    client.agree(&uri, &posts);
+
+    let built = format!("select u.id, (select json_agg(json_build_object('title', p.title, 'body', p.body)) from {posts} p where p.author_id = u.id) as posts from {users} u\n");
+    client.change(&uri, 200, &built);
+    let summary = client.hover_until(&uri, &built, "select", |v| v.contains("posts:"));
+    assert!(sql_lines(&summary).any(|l| l.starts_with("posts: json") && l.contains("{ title: text, body: text? }[]")), "{summary}");
+    assert!(!summary.contains("¬NUL"), "{summary}");
+
+    let typo = format!("select u.nmae from {users} u\n");
+    client.change(&uri, 300, &typo);
+    let found = client.wait_for(&uri, "column u.nmae does not exist");
+    assert_eq!(found[0]["code"], "42703", "{found}");
+    assert_eq!(found[0]["message"], "column u.nmae does not exist", "{found}");
+    client.finish();
+    run_in(&project.0, &format!("drop table {posts}; drop table {users}"));
+}
+
+/// On MySQL, the server `REYLO_TEST_MYSQL` names, as on Postgres; a MySQL error's name, which the message gives, is left out as its number is the diagnostic's code. Skipped without one.
+#[test]
+fn a_column_reads_as_declared_in_every_hover_on_mysql() {
+    let Ok(server) = std::env::var("REYLO_TEST_MYSQL") else { return };
+    let name = format!("reylo_lsp_{}", std::process::id());
+    let project = server_project("declared-mysql", &server);
+    run_in(&project.0, &format!("drop database if exists {name}; create database {name}"));
+    std::fs::write(project.0.join(".env"), format!("DATABASE_URL={}/{name}\n", server.trim_end_matches('/'))).unwrap();
+    run_in(&project.0, "create table items (id int unsigned primary key, name varchar(255) not null, price decimal(10,2), note text, kind enum('a','b'))");
+    let mut client = Client::start(&project.0);
+    let uri = project.uri("q.sql");
+    client.open(&uri, "select 1\n");
+    let columns = client.agree(&uri, "items");
+    let expected: Vec<(String, String)> = [("id", "int unsigned"), ("name", "varchar(255)"), ("price", "decimal(10,2)?"), ("note", "text?"), ("kind", "enum('a', 'b')?")].iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+    assert_eq!(columns, expected);
+
+    let typo = "select nmae from items\n";
+    client.change(&uri, 300, typo);
+    let found = client.wait_for(&uri, "Unknown column 'nmae'");
+    assert_eq!(found[0]["code"], "1054", "{found}");
+    assert_eq!(found[0]["message"], "Unknown column 'nmae' in 'field list'", "{found}");
+    client.finish();
+    run_in(&project.0, &format!("drop database {name}"));
 }
