@@ -13131,6 +13131,11 @@ mod tests {
         // As Vitess (PlanetScale's MySQL) gives it, with the statement after the server's own message.
         let b = crate::db::mysql_breach(1062, "Duplicate entry 'x' for key 'users.email' (errno 1062) (sqlstate 23000) (CallerID: planetscale-admin): Sql: \"alter table users add unique key email (email)\", BindVars: {}").unwrap();
         assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "email"));
+        // A duplicated value that holds those words is MySQL's own.
+        let b = crate::db::mysql_breach(1062, "Duplicate entry 'connection (errno 111)' for key 'users.email'").unwrap();
+        assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "email"));
+        let b = crate::db::mysql_breach(1062, "Duplicate entry 'value (errno example)' for key 'users.email' (errno 1062) (sqlstate 23000) (CallerID: planetscale-admin): Sql: \"alter table users add unique key email (email)\", BindVars: {}").unwrap();
+        assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "email"));
         let b = crate::db::mysql_breach(3819, "Check constraint 'people_mood' is violated.").unwrap();
         assert_eq!(b.name, "people_mood");
     }
