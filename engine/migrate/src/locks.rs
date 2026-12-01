@@ -1041,7 +1041,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
     let (mut any_changed, mut any_renamed) = (false, false);
     // The indexes each earlier statement dropped or renamed, as one clause list each, which each table's
     // copy takes as the statement did.
-    let mut indexes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut indexes: BTreeMap<String, Vec<Vec<(String, Option<String>)>>> = BTreeMap::new();
     for s in statements {
         if !crate::sql::alters_table(s) {
             // A trigger leaves its table as it is.
@@ -1069,14 +1069,16 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         let copies = copies_rows && !unchecked.contains(&key);
         // A table the file makes or renames.
         let known = is_itself(&key) && there.contains(&key);
+        // Whether the copy took the indexes as the earlier statements left them.
+        let mut faithful = true;
         let answer = match &read.asks {
             Some(Asks::Nothing) => Some(false),
             _ if !known => None,
             Some(Asks::Unknown) => None,
             Some(Asks::Copy) => copies_rows.then_some(true),
             Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key)).await {
-                Ok(false) => None,
-                Ok(true) => {
+                Ok(copied) => {
+                    faithful = copied;
                     let answer = match db.script(&t.instant).await {
                         Ok(()) => (!t.in_place).then_some(false),
                         Err(e) if online_refused(&e) => match &t.own {
@@ -1113,8 +1115,8 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
                 None => None,
                 Some(Text::Copy) => copies_rows.then_some(true),
                 Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key)).await {
-                    Ok(false) => None,
-                    Ok(true) => {
+                    Ok(copied) => {
+                        faithful = copied;
                         let answer = match db.script(&tried).await {
                             Ok(()) => (!own).then_some(false),
                             Err(e) => online_refused(&e).then_some(true),
@@ -1126,8 +1128,9 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
                 },
             },
         };
-        // What the copy makes instantly, the table may not once it is another.
-        let answer = answer.filter(|blocks| *blocks || steady || read.asks == Some(Asks::Nothing));
+        // What the copy makes instantly, the table may not once it is another, nor where the copy hasn't
+        // its indexes as the earlier statements left them.
+        let answer = answer.filter(|blocks| *blocks || steady && faithful || read.asks == Some(Asks::Nothing));
         if let Some(name) = read.renames {
             renamed.insert(key.clone());
             // A name past ASCII is matched by the server's own rules for its case, which aren't these.
@@ -1138,7 +1141,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             unchecked.insert(key.clone());
         }
         if !read.indexes.is_empty() {
-            indexes.entry(key.clone()).or_default().push(read.indexes.join(", "));
+            indexes.entry(key.clone()).or_default().push(read.indexes.clone());
         }
         if !(answer == Some(false) && read.neutral) {
             changed.insert(key);
@@ -1190,12 +1193,23 @@ async fn table_id(db: &mut Db, table: &str) -> Option<String> {
 
 /// Makes an empty copy of `table` named `copy`, with its indexes as the earlier statements of the file
 /// that drop or rename them (`changes`, each statement's clauses together) left them. Whether the copy
-/// took them all: where it didn't, it isn't the table, and is dropped.
-async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<String>>) -> Result<bool, Error> {
+/// took them all: where it didn't, it isn't the table, and is made again as the table is.
+async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<Vec<(String, Option<String>)>>>) -> Result<bool, Error> {
     db.exec(&copy_of(copy, table)).await?;
     for change in changes.into_iter().flatten() {
-        if db.exec(&format!("alter table {copy} {change}")).await.is_err() {
+        let mut clauses = Vec::new();
+        for (clause, index) in change {
+            let has = match index {
+                Some(index) if !index.contains('\\') => !db.rows(&format!("select 1 as i from information_schema.statistics where table_schema = database() and table_name = '{copy}' and lower(index_name) = lower('{}') limit 1", index.replace('\'', "''"))).await?.is_empty(),
+                _ => true,
+            };
+            if has {
+                clauses.push(clause.as_str());
+            }
+        }
+        if !clauses.is_empty() && db.exec(&format!("alter table {copy} {}", clauses.join(", "))).await.is_err() {
             db.exec(&format!("drop table {copy}")).await?;
+            db.exec(&copy_of(copy, table)).await?;
             return Ok(false);
         }
     }
@@ -1230,8 +1244,9 @@ struct Read {
     renames: Option<Option<String>>,
     /// Whether it drops a check, or may.
     unchecks: bool,
-    /// Its clauses that drop or rename an index, which the copies of its table take after it.
-    indexes: Vec<String>,
+    /// Its clauses that drop or rename an index, which the copies of its table take after it, each with
+    /// the index it drops where it is one only if the copy has that index.
+    indexes: Vec<(String, Option<String>)>,
     /// Whether it leaves what a later change of the table costs as it was: it only adds columns, or
     /// drops or renames what reads no row.
     neutral: bool,
@@ -1373,7 +1388,12 @@ fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, 
     let unchecks = clauses.iter().any(|&id| matches!(check(id), Some(Check::Drop | Check::Alter(false))) || begins(id, "DROP", &["CONSTRAINT"]));
     let single = of("AlterTableSpecSingleOpt").first().copied().filter(|&id| !words(id).is_empty());
     let of_partition = |id: u32, what: &[&str]| what.iter().any(|w| begins(id, w, &["PARTITION"]));
-    let indexes: Vec<String> = clauses.iter().copied().filter(|&id| (begins(id, "DROP", &["INDEX", "KEY"]) || begins(id, "RENAME", &["INDEX", "KEY"])) && !words(id).iter().any(|w| w.trim_matches(['`', '"']) == "PRIMARY")).map(text).collect();
+    // A constraint dropped is one of the copy's indexes only where it was the table's: the copy's checks
+    // have other names, and it has no foreign key.
+    let indexes: Vec<(String, Option<String>)> = clauses.iter().copied().filter(|&id| !words(id).iter().any(|w| w.trim_matches(['`', '"']) == "PRIMARY")).filter_map(|id| match tree.leaves_of(id).collect::<Vec<_>>()[..] {
+        [_, _, name] if begins(id, "DROP", &["CONSTRAINT"]) => Some((format!("drop index {}", tree.slice(name)), Some(unquote(tree.slice(name))))),
+        _ => (begins(id, "DROP", &["INDEX", "KEY"]) || begins(id, "RENAME", &["INDEX", "KEY"])).then(|| (text(id), None)),
+    }).collect();
     let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, indexes: indexes.clone(), neutral, asks: Some(asks) };
     // One on a partition has no clauses in the grammar for some.
     if clauses.is_empty() && single.is_none() || clauses.iter().copied().chain(single).any(|id| of_partition(id, PARTITION_ADMIN)) {
@@ -2395,6 +2415,18 @@ mod tests {
             db.exec(&format!("create table {merge} (id int not null, v int) engine=merge union=(part)")).await.unwrap();
         }
         db.exec("alter table keyed disable keys").await.unwrap();
+        db.exec("create table ck (id int not null, v int, primary key (id), constraint ck_v check (v < 100))").await.unwrap();
+        // A table InnoDB keeps has an id, which a table of another engine hasn't, nor one a user can't read.
+        assert!(table_id(&mut db, "spare").await.is_some());
+        assert_eq!(table_id(&mut db, "keyed").await, None);
+        let user = format!("reylo_np_{}", std::process::id());
+        db.exec(&format!("create user '{user}'@'%'")).await.unwrap();
+        db.exec(&format!("grant all on {name}.* to '{user}'@'%'")).await.unwrap();
+        let at = url.find('@').expect("a user in the URL");
+        let mut plain = Db::Mysql(crate::db::open_mysql(&format!("mysql://{user}{}/{name}", url[at..].trim_end_matches('/'))).await.unwrap());
+        let unread = table_id(&mut plain, "spare").await;
+        db.exec(&format!("drop user '{user}'@'%'")).await.unwrap();
+        assert_eq!(unread, None);
         for (sql, says) in [
             ("alter table \"t\"\"t\" add column n int", ""),
             ("alter table \"t\"\"t\" modify column v bigint", "rewrites t\"t, copying every row while it blocks writes to it"),
@@ -2408,6 +2440,7 @@ mod tests {
             ("alter table \"t\"\"t\" modify column v bigint, lock=exclusive", "may block reads and writes to t\"t while it reads every row: it names its own lock"),
             ("lock tables \"t\"\"t\" write; alter table \"t\"\"t\" modify column s bigint; unlock tables", "rewrites t\"t, copying every row while it blocks reads and writes to it"),
             ("alter table \"keyed\" rename to \"kept\", enable keys", "blocks reads and writes to keyed while it reads every row"),
+            ("lock tables ck write; alter table ck drop check ck_v; alter table ck add constraint ck_w check (v < 50); unlock tables", "blocks reads and writes to ck while it reads every row"),
             ("alter table \"kept\" rename to \"keyed\", modify column v bigint", "rewrites kept, copying every row while it blocks writes to it"),
             ("alter table \"keyed\" rename to \"kept\", modify column v int", "rewrites keyed, copying every row while it blocks writes to it"),
         ] {
