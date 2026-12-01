@@ -5645,7 +5645,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
         ("add column n int invisible, algorithm=copy", plain("users", "v int, n int invisible"), Some(reads)),
         ("add column n int invisible, algorithm=copy, algorithm=default", plain("users", "v int, n int invisible"), Some(untried)),
         ("add column n int invisible, lock=shared", plain("users", "v int, n int invisible"), Some(untried)),
-        ("comment 'x', lock=exclusive", plain("users", "v int").replace("));", ")) comment='x';"), Some(untried)),
+        ("comment 'x', lock=exclusive", plain("users", "v int").replace("));", ")) comment='x';"), None),
         ("add column n int, lock=default", plain("users", "v int, n int"), None),
         ("add column n int", plain("users", "v int, n int"), None),
         // One that needs what an earlier statement of the file made, which the copy lacks.
@@ -5661,9 +5661,9 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     // holds its checks under names of its own.
     let (of_kept, of_copied) = (", constraint kept_v check (v < 100)", ", constraint copied_v check (v < 100)");
     tries.push(("kept".into(), "drop check kept_v".into(), base.concat().replace(of_kept, ""), None));
-    tries.push(("kept".into(), "drop check kept_v, modify column v bigint".into(), base.concat().replace(&format!("v int, primary key (id){of_kept}"), "v bigint, primary key (id)"), Some(untried.replace("users", "kept"))));
+    tries.push(("kept".into(), "drop check kept_v, modify column v bigint".into(), base.concat().replace(&format!("v int, primary key (id){of_kept}"), "v bigint, primary key (id)"), Some(rewrites.replace("users", "kept"))));
     tries.push(("kept".into(), "drop check kept_v, add column n int".into(), base.concat().replace(&format!("primary key (id){of_kept}"), "n int, primary key (id)"), None));
-    tries.push(("copied".into(), "drop check copied_v".into(), base.concat().replace(of_copied, ""), Some(untried.replace("users", "copied"))));
+    tries.push(("copied".into(), "drop check copied_v".into(), base.concat().replace(of_copied, ""), Some(format!("blocks reads and writes to copied while it reads every row"))));
     let (key, of_child) = (", key child_p (p)", ", key child_p (p), constraint child_f foreign key (p) references posts (id)");
     tries.push(("child".into(), "drop foreign key child_f, rename index child_p to child_p".into(), base.concat().replace(of_child, key), None));
     // What the copy makes instantly, or not, the table made again may not, or may.
@@ -5783,10 +5783,45 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     p.schema(&format!("{}{}", base.concat(), touch(1)));
     p.relock();
     assert_eq!(p.dev().await, 0, "{}", p.peek());
+    // A MyISAM table's check dropped makes the table again, which `new` refuses until `--blocking`.
+    let blocking = reylo_migrate::Choices { blocking: true, ..Default::default() };
     p.schema(&format!("{}{}", base.concat().replace(of_copied, ""), touch(2)));
     p.output();
-    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "uncheck", &Default::default(), log).await).await, 0, "{}", p.peek());
-    assert!(p.output().contains(&format!("! It {}", untried.replace("users", "copied"))));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "uncheck", &Default::default(), log).await).await, 1, "{}", p.peek());
+    assert!(p.output().contains("✗ This migration blocks reads and writes to copied while it reads every row"));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "uncheck", &blocking, log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.output();
+    // On an InnoDB table: a check enforced again reads every row, one that isn't reads none, and nor do
+    // an index dropped or renamed, or the table's comment or next `auto_increment`.
+    let kept = |constraint: &str, keys: &str, options: &str| checked("kept", "innodb").replace(of_kept, &format!("{keys}{constraint}")).replace("engine=innodb", &format!("engine=innodb{options}"));
+    let touched = |table: String, v: u8| format!("{}{}{table}create trigger kept_touch before update on kept for each row set new.v = {v};\n", base.concat().replace(of_copied, "").replace(&checked("kept", "innodb"), ""), touch(2));
+    p.schema(&touched(kept(", constraint kept_v check (v < 100)", ", key kept_k (v)", ""), 1));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "touch_kept", &Default::default(), log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    let mut v = 1;
+    for (name, constraint, keys, options, refused) in [
+        ("recheck", ", constraint kept_v check (v < 200)", ", key kept_k (v)", "", true),
+        ("unenforce", ", constraint kept_v check (v < 200) not enforced", ", key kept_k (v)", "", false),
+        ("unindex", ", constraint kept_v check (v < 200) not enforced", "", "", false),
+        ("comment", ", constraint kept_v check (v < 200) not enforced", "", " comment='kept'", false),
+        ("enforce", ", constraint kept_v check (v < 300)", "", " comment='kept'", true),
+    ] {
+        v += 1;
+        p.schema(&touched(kept(constraint, keys, options), v));
+        p.output();
+        let code = p.run(async |o, log| reylo_migrate::create(o, name, &Default::default(), log).await).await;
+        let said = p.output();
+        assert_eq!(code, refused as i32, "{name}: {said}");
+        match refused {
+            true => {
+                assert!(said.contains("✗ This migration blocks reads and writes to kept while it reads every row"), "{name}: {said}");
+                assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &blocking, log).await).await, 0, "{}", p.peek());
+            }
+            false => assert!(!said.contains("! It "), "{name}: {said}"),
+        }
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+    }
 }
 
 mod adversarial {

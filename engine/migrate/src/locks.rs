@@ -1030,7 +1030,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
     let engines = mysql_engines(db).await?;
     // A name no table or view of the database has.
     let copy = (0..).map(|n| format!("__reylo_lock_probe_{n}")).find(|c| !engines.contains_key(c)).expect("a free name");
-    let is_innodb = |key: &str| engines.get(key).is_some_and(|e| e == "InnoDB");
+    let engine_of = |key: &str| engines.get(key).map(String::as_str);
     let mut found = Watched::default();
     // The tables an earlier statement may have made another of, or given the name to another, or taken
     // a check from that the copies keep; and whether one may have of any table.
@@ -1053,19 +1053,21 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         }
         let is_itself = |key: &String| !any_renamed && !renamed.contains(key);
         let is_steady = |key: &String| is_itself(key) && !any_changed && !changed.contains(key);
-        let read = read_alter(&s.text, &copy, options, |table| is_innodb(&table.to_lowercase()) && is_steady(&table.to_lowercase()));
+        let read = read_alter(&s.text, &copy, options, |table| is_steady(&table.to_lowercase()).then(|| engine_of(&table.to_lowercase())).flatten());
         let Some(table) = read.table.clone().or_else(|| altered(&s.text)) else { continue };
         let key = table.to_lowercase();
         let steady = is_steady(&key);
-        // What MySQL refuses for a table of such an engine, it copies the rows for.
-        let copies = steady && !unchecked.contains(&key) && engines.get(&key).is_some_and(|e| holds_rows(e));
+        // What MySQL copies the table for, it copies the rows of where its engine keeps them; and what it
+        // refuses the copy, it copies the table for, where the copy has no check the table has lost.
+        let copies_rows = steady && engines.get(&key).is_some_and(|e| holds_rows(e));
+        let copies = copies_rows && !unchecked.contains(&key);
         // A table the file makes or renames.
         let known = is_itself(&key) && there.contains(&key);
         let answer = match &read.asks {
             Some(Asks::Nothing) => Some(false),
             _ if !known => None,
             Some(Asks::Unknown) => None,
-            Some(Asks::Copy) => copies.then_some(true),
+            Some(Asks::Copy) => copies_rows.then_some(true),
             Some(Asks::Try(t)) => match db.exec(&copy_of(&copy, &table)).await {
                 Ok(()) => {
                     let answer = match db.script(&t.instant).await {
@@ -1074,12 +1076,8 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
                             Some(in_place) => (matches!(db.script(in_place).await, Err(e) if online_refused(&e)) && copies).then_some(true),
                             None => Some(true),
                         },
-                        // The copy has none of the table's foreign keys, and names its checks anew.
-                        Err(_) => match &t.rest {
-                            Rest::Nothing => Some(false),
-                            Rest::Try(rest) => (db.script(rest).await.is_ok() && !t.in_place).then_some(false),
-                            Rest::Unknown => None,
-                        },
+                        // The copy has none of the table's foreign keys, nor what an earlier statement made.
+                        Err(_) => None,
                     };
                     db.exec(&format!("drop table {copy}")).await?;
                     answer
@@ -1090,7 +1088,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             // One the grammar doesn't read is tried as its text.
             None => match read_text(&s.text, &copy, options) {
                 None => None,
-                Some(Text::Copy) => copies.then_some(true),
+                Some(Text::Copy) => copies_rows.then_some(true),
                 Some(Text::Try(tried, own)) => match db.exec(&copy_of(&copy, &table)).await {
                     Ok(()) => {
                         let answer = match db.script(&tried).await {
@@ -1133,7 +1131,7 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         return Ok(found);
     }
     for s in statements {
-        let read = read_alter(&s.text, &copy, options, is_innodb);
+        let read = read_alter(&s.text, &copy, options, engine_of);
         let ran = match read.table.filter(|_| crate::sql::alters_table(s)) {
             Some(table) => match rebuilds_keys(db, &table, &s.text, options).await {
                 Ok(rebuilds) => {
@@ -1192,10 +1190,12 @@ struct Read {
 /// How it is tried on an empty copy of its table.
 #[derive(Debug, PartialEq, Eq)]
 enum Asks {
-    /// It isn't: it names `algorithm=copy`, with which MySQL makes the table again whatever the change.
+    /// It isn't: it names `algorithm=copy`, or adds an enforced check, which MySQL checks every row for
+    /// as it makes the table again, or changes a MyISAM table's checks, which MySQL makes it again for.
     Copy,
-    /// It isn't: it only renames the table, or drops a foreign key or an InnoDB table's check, which
-    /// reads no row (another engine's table is copied without its check), or enables keys or disables
+    /// It isn't: on an InnoDB table it only drops foreign keys, checks, constraints and indexes, adds or
+    /// alters checks it doesn't enforce and renames indexes, which reads no row, or changes the table's
+    /// comment or the next `auto_increment` alone; or it renames the table, or enables keys or disables
     /// them, which the keys' own state answers.
     Nothing,
     /// It isn't: it acts on a partition apart from the algorithm it names (`exchange`, `check`,
@@ -1217,18 +1217,6 @@ struct Try {
     /// With `algorithm=inplace`, where it names its own algorithm or lock, or its table in double
     /// quotes: refused that as well, MySQL copies the table, and else the change may read no row.
     own: Option<String>,
-    /// What to try where the copy fails for lacking what the statement names.
-    rest: Rest,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Rest {
-    /// Nothing: each of its clauses reads no row (a drop above, an InnoDB table's index renamed).
-    Nothing,
-    /// It, without the checks it drops, which an instant change may. One beside a foreign key's drop or
-    /// an index's new name is made in place, and one beside keys switched is copied.
-    Try(String),
-    Unknown,
 }
 
 /// The statements on a partition that run apart from the algorithm they name, and read its rows or
@@ -1263,8 +1251,16 @@ fn renames_table(words: &[String]) -> bool {
     words.iter().enumerate().any(|(k, w)| w == "RENAME" && !matches!(words.get(k + 1).map(String::as_str), Some("COLUMN" | "INDEX" | "KEY")))
 }
 
+/// What a clause of an `alter table` does to a check, and whether the check is then enforced.
+#[derive(Debug, PartialEq, Eq)]
+enum Check {
+    Drop,
+    Add(bool),
+    Alter(bool),
+}
+
 /// What an `alter table` asks, tried on `copy`.
-fn read_alter(statement: &str, copy: &str, options: syntax::mysql::Options, innodb: impl Fn(&str) -> bool) -> Read {
+fn read_alter<'e>(statement: &str, copy: &str, options: syntax::mysql::Options, engine: impl Fn(&str) -> Option<&'e str>) -> Read {
     use syntax::mysql::kind_name;
     let tree = syntax::mysql::parse_tree_with(statement, options);
     let kind = |id: u32| kind_name(tree.node(id).kind);
@@ -1296,7 +1292,18 @@ fn read_alter(statement: &str, copy: &str, options: syntax::mysql::Options, inno
     let renames = |id: u32| words(id)[0] == "RENAME" && tree.children(id).iter().any(|&c| kind(c) == "TableName");
     let options_of = |id: u32| tree.children(id).iter().any(|&c| matches!(kind(c), "AlgorithmClause" | "LockClause"));
     let renaming = clauses.iter().rev().find(|&&id| renames(id)).map(|&id| of("TableName").into_iter().find(|&t| tree.node(t).start > tree.node(id).start && tree.node(t).end <= tree.node(id).end).and_then(name_of));
-    let unchecks = clauses.iter().any(|&id| begins(id, "DROP", &["CHECK", "CONSTRAINT"]));
+    // What a clause does to a check: drops it, or adds or alters one, enforced or not.
+    let check = |id: u32| -> Option<Check> {
+        let words = words(id);
+        let enforced = !words.ends_with(&["NOT".to_string(), "ENFORCED".to_string()]);
+        match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["DROP", "CHECK", _] => Some(Check::Drop),
+            ["ALTER", "CHECK" | "CONSTRAINT", ..] => Some(Check::Alter(enforced)),
+            ["ADD", "CHECK", ..] | ["ADD", "CONSTRAINT", "CHECK", ..] | ["ADD", "CONSTRAINT", _, "CHECK", ..] => Some(Check::Add(enforced)),
+            _ => None,
+        }
+    };
+    let unchecks = clauses.iter().any(|&id| matches!(check(id), Some(Check::Drop | Check::Alter(false))) || begins(id, "DROP", &["CONSTRAINT"]));
     let single = of("AlterTableSpecSingleOpt").first().copied().filter(|&id| !words(id).is_empty());
     let of_partition = |id: u32, what: &[&str]| what.iter().any(|w| begins(id, w, &["PARTITION"]));
     let read = |asks: Asks, neutral: bool| Read { table: table.clone(), text: plain.clone(), renames: renaming.clone(), unchecks, neutral, asks: Some(asks) };
@@ -1321,26 +1328,44 @@ fn read_alter(statement: &str, copy: &str, options: syntax::mysql::Options, inno
         let parts: Vec<String> = std::iter::once(format!("algorithm={algorithm}")).chain(clauses.iter().map(|&id| text(id))).collect();
         format!("alter table {copy} {}{}{last}", parts.join(", "), if last.is_empty() { "" } else if partitioning { " " } else { ", " })
     };
-    let innodb = table.as_deref().is_some_and(innodb);
+    let engine = table.as_deref().and_then(engine);
+    let innodb = engine == Some("InnoDB");
     // Keys enabled or disabled are answered as the file is replayed.
-    let drops_key = |id: u32| begins(id, "DROP", &["FOREIGN"]);
     let switches = |id: u32| begins(id, "ENABLE", &["KEYS"]) || begins(id, "DISABLE", &["KEYS"]);
-    let drops_check = |id: u32| innodb && begins(id, "DROP", &["CHECK"]);
-    let renames_index = |id: u32| innodb && begins(id, "RENAME", &["INDEX", "KEY"]);
-    if single.is_none() && (clauses.iter().all(|&id| drops_key(id) || drops_check(id)) || clauses.iter().all(|&id| switches(id))) {
+    if single.is_none() && clauses.iter().all(|&id| switches(id)) {
         return read(Asks::Nothing, true);
     }
-    let reads_none = single.is_none() && clauses.iter().all(|&id| drops_key(id) || drops_check(id) || renames_index(id));
-    let rest = if reads_none {
-        Rest::Nothing
-    } else if clauses.iter().any(|&id| drops_check(id)) && !clauses.iter().any(|&id| drops_key(id) || renames_index(id) || switches(id)) {
-        Rest::Try(with("instant", &clauses.iter().copied().filter(|&id| !drops_check(id)).collect::<Vec<_>>()))
-    } else {
-        Rest::Unknown
+    // A check dropped, or one added or altered and not enforced, which reads no row.
+    let free_check = |id: u32| innodb && matches!(check(id), Some(Check::Drop | Check::Add(false) | Check::Alter(false)));
+    let checks = clauses.iter().filter_map(|&id| check(id)).collect::<Vec<_>>();
+    if checks.contains(&Check::Add(true)) || engine == Some("MyISAM") && (!checks.is_empty() || clauses.iter().any(|&id| begins(id, "DROP", &["CONSTRAINT"]))) {
+        return read(Asks::Copy, false);
+    }
+    let named = |id: u32, name: &str| words(id).iter().any(|w| w.trim_matches('`') == name);
+    let free = |id: u32| {
+        begins(id, "DROP", &["FOREIGN"]) || innodb && (free_check(id) || begins(id, "DROP", &["CONSTRAINT", "INDEX", "KEY"]) && !named(id, "PRIMARY") || begins(id, "RENAME", &["INDEX", "KEY"]))
     };
-    let in_place = algorithm == "INPLACE" && clauses.iter().any(|&id| matches!(words(id)[0].as_str(), "ADD" | "DROP") && !drops_key(id) && !drops_check(id));
+    // A comment or the next `auto_increment` of a table is its definition's, alone; beside an index's change,
+    // MySQL 8.0 makes the table again.
+    let table_options = |id: u32| {
+        let mut options = of("TableOption").into_iter().filter(|&o| tree.node(o).start >= tree.node(id).start && tree.node(o).end <= tree.node(id).end).peekable();
+        options.peek().is_some() && options.all(|o| words(o).iter().find(|w| *w != "FORCE").is_some_and(|w| w == "COMMENT" || w == "AUTO_INCREMENT"))
+    };
+    if single.is_none() && (clauses.iter().all(|&id| free(id)) || innodb && matches!(clauses[..], [only] if table_options(only))) {
+        return read(Asks::Nothing, true);
+    }
+    // An enforced check altered reads every row where it wasn't enforced before, and keys switched beside
+    // another change make an InnoDB table again, which a try of the change alone doesn't say.
+    if checks.contains(&Check::Alter(true)) || innodb && clauses.iter().any(|&id| switches(id)) {
+        return read(Asks::Unknown, false);
+    }
+    // The checks the copy names anew are left out of its try: none reads a row, nor keeps the rest from
+    // being made instantly.
+    clauses.retain(|&id| !free_check(id));
+    let drops_key = |id: u32| begins(id, "DROP", &["FOREIGN", "CONSTRAINT"]);
+    let in_place = algorithm == "INPLACE" && clauses.iter().any(|&id| matches!(words(id)[0].as_str(), "ADD" | "DROP") && !drops_key(id));
     let adds = single.is_none() && clauses.iter().all(|&id| words(id)[0] == "ADD");
-    read(Asks::Try(Try { instant: with("instant", &clauses), in_place, own: own.then(|| with("inplace", &clauses)), rest }), adds || reads_none)
+    read(Asks::Try(Try { instant: with("instant", &clauses), in_place, own: own.then(|| with("inplace", &clauses)) }), adds)
 }
 
 /// How an `alter table` the grammar doesn't read is tried, by its words alone.
@@ -2098,10 +2123,15 @@ mod tests {
         assert_eq!(tried("create table t (id int)"), None);
         assert_eq!(tried("alter table app.users add column bio text"), None);
         // On a copy of the table.
-        let reads = |s: &str| read_alter(s, "probe", options, |table| table == "t" || table == "order").asks;
-        let tries = |instant: &str, own: bool, in_place: bool, rest: Rest| {
+        let engine = |table: &str| match table {
+            "t" | "order" => Some("InnoDB"),
+            "my" => Some("MyISAM"),
+            _ => None,
+        };
+        let reads = |s: &str| read_alter(s, "probe", options, engine).asks;
+        let tries = |instant: &str, own: bool, in_place: bool| {
             let with = |algorithm: &str| format!("alter table probe algorithm={algorithm}{instant}");
-            Some(Asks::Try(Try { instant: with("instant"), in_place, own: own.then(|| with("inplace")), rest }))
+            Some(Asks::Try(Try { instant: with("instant"), in_place, own: own.then(|| with("inplace")) }))
         };
         for (sql, instant) in [
             ("alter table `order` rename column n to m", ", rename column n to m"),
@@ -2114,8 +2144,31 @@ mod tests {
             ("alter table t add column n int /*!90000 , lock=none */", ", add column n int"),
             ("alter table t rename column a to b, rename to u", ", rename column a to b"),
             ("alter table m drop check c", ", drop check c"),
+            ("alter table m rename index a to b", ", rename index a to b"),
+            ("alter table m drop index a", ", drop index a"),
+            ("alter table m comment 'x'", ", comment 'x'"),
+            // A check dropped, or added or altered and not enforced, is left out of the try.
+            ("alter table t drop check c, add column n int", ", add column n int"),
+            ("alter table t add constraint c check (n > 0) not enforced, add column n int", ", add column n int"),
+            ("alter table t alter check c not enforced, modify column v bigint, drop check d", ", modify column v bigint"),
+            ("alter table t drop check c, drop check d remove partitioning", " remove partitioning"),
+            ("alter table t add column n int check (n > 0)", ", add column n int check (n > 0)"),
+            // Beside a change made instantly, one that isn't has the whole made in place.
+            ("alter table t drop foreign key f, add column n int", ", drop foreign key f, add column n int"),
+            ("alter table t drop constraint f, add column n int", ", drop constraint f, add column n int"),
+            ("alter table t rename index a to b, add column n int", ", rename index a to b, add column n int"),
+            ("alter table t drop index a, add column n int", ", drop index a, add column n int"),
+            ("alter table t drop check c, rename key a to b, add column n int", ", rename key a to b, add column n int"),
+            ("alter table t drop foreign key f remove partitioning", ", drop foreign key f remove partitioning"),
+            ("alter table t drop primary key", ", drop primary key"),
+            ("alter table t drop index `PRIMARY`", ", drop index `PRIMARY`"),
+            // An index's change beside the table's comment, which MySQL 8.0 makes the table again for.
+            ("alter table t drop index a, comment 'x'", ", drop index a, comment 'x'"),
+            ("alter table t rename index a to b, auto_increment = 5", ", rename index a to b, auto_increment = 5"),
+            ("alter table t comment 'x' engine = innodb", ", comment 'x' engine = innodb"),
+            ("alter table t comment 'x', comment 'y'", ", comment 'x', comment 'y'"),
         ] {
-            assert_eq!(reads(sql), tries(instant, false, false, Rest::Unknown), "{sql}");
+            assert_eq!(reads(sql), tries(instant, false, false), "{sql}");
         }
         for (sql, instant, in_place) in [
             ("alter table t algorithm inplace, rename to u, modify column v int, lock=none", ", modify column v int", false),
@@ -2125,31 +2178,32 @@ mod tests {
             ("alter table t algorithm=inplace, add column n int, algorithm=instant", ", add column n int", false),
             ("alter table t add column n int, algorithm=inplace", ", add column n int", true),
             ("alter table t drop n, algorithm=inplace", ", drop n", true),
+            ("alter table t drop check c, add column n int, algorithm=inplace", ", add column n int", true),
+            ("alter table t drop foreign key f, algorithm=inplace, rename column a to b", ", drop foreign key f, rename column a to b", false),
         ] {
-            assert_eq!(reads(sql), tries(instant, true, in_place, Rest::Unknown), "{sql}");
+            assert_eq!(reads(sql), tries(instant, true, in_place), "{sql}");
         }
-        assert_eq!(read_alter("alter table \"t\" add column n int", "probe", syntax::mysql::Options { ansi_quotes: true, ..options }, |_| true).asks, tries(", add column n int", true, false, Rest::Unknown));
-        for copies in ["alter table t add column n int, algorithm=copy", "alter table t algorithm = instant, add column n int, ALGORITHM COPY", "alter table t rename to u, /*!50000 algorithm=copy */", "alter table t algorithm=copy, drop partition p", "alter table t algorithm=copy, add partition (partition p2 values less than (3))"] {
-            assert_eq!(reads(copies), Some(Asks::Copy), "{copies}");
+        assert_eq!(read_alter("alter table \"t\" add column n int", "probe", syntax::mysql::Options { ansi_quotes: true, ..options }, |_| Some("InnoDB")).asks, tries(", add column n int", true, false));
+        let copies = ["alter table t add column n int, algorithm=copy", "alter table t algorithm = instant, add column n int, ALGORITHM COPY", "alter table t rename to u, /*!50000 algorithm=copy */", "alter table t algorithm=copy, drop partition p", "alter table t algorithm=copy, add partition (partition p2 values less than (3))"];
+        // An enforced check added, on any engine, and a MyISAM table's checks changed.
+        let checked = ["alter table t add constraint c check (n > 0)", "alter table t add check (n > 0), add column n int", "alter table t drop check c, add constraint c check (n > 1) enforced", "alter table m add constraint check (n > 0)", "alter table my drop check c", "alter table my add check (n > 0) not enforced", "alter table my alter check c not enforced", "alter table my drop constraint c"];
+        for sql in copies.into_iter().chain(checked) {
+            assert_eq!(reads(sql), Some(Asks::Copy), "{sql}");
         }
-        for nothing in ["alter table t rename to u", "alter table t rename as `u`", "alter table t rename = u, lock=exclusive", "alter table t rename u, algorithm=inplace", "alter table t drop foreign key f, drop check c", "alter table t lock=none", "alter table m drop foreign key f", "alter table m enable keys", "alter table t rename u, disable keys, enable keys"] {
-            assert_eq!(reads(nothing), Some(Asks::Nothing), "{nothing}");
+        let nothing = ["alter table t rename to u", "alter table t rename as `u`", "alter table t rename = u, lock=exclusive", "alter table t rename u, algorithm=inplace", "alter table t drop foreign key f, drop check c", "alter table t lock=none", "alter table m drop foreign key f", "alter table m enable keys", "alter table t rename u, disable keys, enable keys"];
+        // What reads no row of an InnoDB table.
+        let reads_none = ["alter table t drop foreign key f, rename key a to b", "alter table t rename index a to b", "alter table t drop check c", "alter table t drop constraint c, drop index a, drop key b", "alter table t add constraint c check (n > 0) not enforced, alter check d not enforced, rename index a to b", "alter table t comment 'x'", "alter table t auto_increment = 5", "alter table t comment = 'x' auto_increment 5", "alter table t drop index a, rename index b to c, drop foreign key f"];
+        for sql in nothing.into_iter().chain(reads_none) {
+            assert_eq!(reads(sql), Some(Asks::Nothing), "{sql}");
         }
-        for unknown in ["alter table t exchange partition p with table x", "alter table t check partition p", "alter table t optimize partition p", "alter table t repair partition p", "alter table t analyze partition p", "alter table t import partition p tablespace", "alter table t algorithm=copy, truncate partition p", "alter table t algorithm=copy, discard partition p tablespace", "alter table t algorithm=copy, discard tablespace", "alter table t algorithm=copy, import tablespace", "alter table t algorithm=copy, secondary_unload"] {
-            assert_eq!(reads(unknown), Some(Asks::Unknown), "{unknown}");
-        }
-        // What reads no row, where the copy lacks what it names.
-        assert_eq!(reads("alter table t drop foreign key f, rename key a to b"), tries(", drop foreign key f, rename key a to b", false, false, Rest::Nothing));
-        assert_eq!(reads("alter table t rename index a to b"), tries(", rename index a to b", false, false, Rest::Nothing));
-        assert_eq!(reads("alter table t drop check c, add column n int"), tries(", drop check c, add column n int", false, false, Rest::Try("alter table probe algorithm=instant, add column n int".into())));
-        assert_eq!(reads("alter table t drop check c, drop check d remove partitioning"), tries(", drop check c, drop check d remove partitioning", false, false, Rest::Try("alter table probe algorithm=instant remove partitioning".into())));
-        // Beside a change made instantly, one that isn't has the whole made in place.
-        for (sql, instant) in [("alter table t drop foreign key f, add column n int", ", drop foreign key f, add column n int"), ("alter table t rename index a to b, add column n int", ", rename index a to b, add column n int"), ("alter table t drop check c, rename key a to b, add column n int", ", drop check c, rename key a to b, add column n int"), ("alter table t drop foreign key f remove partitioning", ", drop foreign key f remove partitioning"), ("alter table t drop foreign key f, enable keys", ", drop foreign key f, enable keys"), ("alter table t drop check c, disable keys", ", drop check c, disable keys"), ("alter table m rename index a to b", ", rename index a to b"), ("alter table m drop check c, add column n int", ", drop check c, add column n int")] {
-            assert_eq!(reads(sql), tries(instant, false, false, Rest::Unknown), "{sql}");
+        let unknown = ["alter table t exchange partition p with table x", "alter table t check partition p", "alter table t optimize partition p", "alter table t repair partition p", "alter table t analyze partition p", "alter table t import partition p tablespace", "alter table t algorithm=copy, truncate partition p", "alter table t algorithm=copy, discard partition p tablespace", "alter table t algorithm=copy, discard tablespace", "alter table t algorithm=copy, import tablespace", "alter table t algorithm=copy, secondary_unload"];
+        // A check enforced again reads every row only where it wasn't enforced.
+        for sql in unknown.into_iter().chain(["alter table t alter check c enforced", "alter table t alter constraint c enforced, add column n int", "alter table m alter check c enforced", "alter table t drop foreign key f, enable keys", "alter table t drop check c, disable keys"]) {
+            assert_eq!(reads(sql), Some(Asks::Unknown), "{sql}");
         }
         assert_eq!(reads("alter table t no such clause"), None);
         let read = |s: &str| {
-            let r = read_alter(s, "probe", options, |_| true);
+            let r = read_alter(s, "probe", options, |_| Some("InnoDB"));
             (r.table, r.text)
         };
         assert_eq!(read("alter table /*!90000 posts */ `a``b` comment 'x partition by y', drop /* z */ column c"), (Some("a`b".into()), "alter table `a``b` comment '', drop column c".into()));
@@ -2157,7 +2211,7 @@ mod tests {
         assert_eq!(read("alter table t add c int invisible comment 'x'"), (None, "alter table t add c int invisible comment 'x'".into()));
         assert_eq!(read("alter table /*!90000 posts */ users add c int invisible").0, Some("users".into()));
         let after = |s: &str| {
-            let r = read_alter(s, "probe", options, |table| table == "t");
+            let r = read_alter(s, "probe", options, |table| (table == "t").then_some("InnoDB"));
             (r.renames, r.unchecks, r.neutral)
         };
         for neutral in ["alter table t add column n int", "alter table t drop foreign key f, rename index a to b", "alter table t drop foreign key f", "alter table t lock=none, add n int, add m int"] {
@@ -2166,7 +2220,7 @@ mod tests {
         for not in ["alter table t rename column a to b", "alter table t add column n int, rename column a to b", "alter table t add column n int remove partitioning", "alter table t drop column n", "alter table t add c int invisible", "alter table t add column n int, algorithm=copy", "alter table t check partition p"] {
             assert_eq!(after(not), (None, not.contains("invisible"), false), "{not}");
         }
-        for (sql, neutral) in [("alter table t drop check c", true), ("alter table m drop check c", false), ("alter table t add column n int, drop check c", false), ("alter table t drop constraint c", false), ("alter table t algorithm=copy, drop check c", false)] {
+        for (sql, neutral) in [("alter table t drop check c", true), ("alter table m drop check c", false), ("alter table t add column n int, drop check c", true), ("alter table t drop constraint c", true), ("alter table t alter check c not enforced", true), ("alter table t algorithm=copy, drop check c", false)] {
             assert_eq!(after(sql), (None, true, neutral), "{sql}");
         }
         for renames in ["alter table t rename to u", "alter table t rename `u`", "alter table t add column n int, rename as u", "alter table t algorithm=copy, rename = u", "alter table t rename to v, rename to u"] {
