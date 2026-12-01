@@ -1514,12 +1514,13 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         w.push(", ");
                     }
                     let ty = if m.schema.is_some() { json_type(m, dialect) } else if binary(m, dialect) { "longtext".to_string() } else { m.ty.clone() };
-                    // A one-row insert reads its members from the JSON_TABLE itself, so a text column's
-                    // collation is the one an upsert compares its value in: the database's, which a
-                    // column that names none would take from the connection. A character set other
-                    // than JSON's own would convert the JSON's text into it.
+                    // A text column names the database's collation, which one that names none would
+                    // take from the connection, so a one-row insert's value compares with its
+                    // table's columns, as in ON DUPLICATE KEY UPDATE, and a read's is the same on
+                    // every connection. A many-row insert's columns name none. A character set
+                    // other than JSON's own would convert the JSON's text into it.
                     let collate = match &server.collation {
-                        Some((charset, collation)) if found.insert && found.one && bare_text(&ty) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
+                        Some((charset, collation)) if !(found.insert && !found.one) && bare_text(&ty) && !server.mariadb && charset.eq_ignore_ascii_case("utf8mb4") => format!(" COLLATE {collation}"),
                         _ => String::new(),
                     };
                     w.member(k, &format!("{} {ty}{collate} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
@@ -2597,10 +2598,10 @@ mod tests {
         let my = |server: &Server| expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server).sql;
         assert_eq!(
             my(&mysql_8()),
-            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
+            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, CONVERT(`reylo.j`.`x` USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) COLLATE utf8mb4_0900_ai_ci PATH '$.\"x\"' ERROR ON ERROR, `data` longtext COLLATE utf8mb4_0900_ai_ci PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
         );
-        // A one-row insert's text columns alone take the collation: not a label list, not a type
-        // that names its character set, and no column of a many-row insert or of a read.
+        // A one-row insert's and a read's text columns take the collation: not a label list, not a
+        // type that names its character set, and no column of a many-row insert.
         let members = "(a varchar(40) not null, b char varying(9), c text, d enum('x','y'), e set('x'), f varchar(9) character set latin1, g int)";
         let of = |sql: &str, server: &Server| expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server).sql;
         let one = of(&format!("insert into t :p::row{members}"), &mysql_8());
@@ -2608,6 +2609,7 @@ mod tests {
             assert!(one.contains(column), "{column} in {one}");
         }
         assert!(!of(&format!("insert into t :p::rows{members}"), &mysql_8()).contains("COLLATE"));
+        assert!(of(&format!("select r.a from :p::rows{members} r"), &mysql_8()).contains("`a` varchar(40) COLLATE utf8mb4_0900_ai_ci PATH"));
         let latin1 = Server::of(&[vec![serde_json::json!("8.4.11"), serde_json::json!("latin1"), serde_json::json!("latin1_swedish_ci")]]);
         for server in [&latin1, &mariadb(), &Server::default()] {
             assert!(!of(&format!("insert into t :p::row{members}"), server).contains("COLLATE"));
