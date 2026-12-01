@@ -250,6 +250,9 @@ pub(crate) fn mysql_breach(code: u16, message: &str) -> Option<Breach> {
         1452 => Some(Breach { kind: Breaks::ForeignKey, name: between("CONSTRAINT `", "` FOREIGN KEY")?, ..Breach::default() }),
         // Duplicate entry 'a' for key 'users.email'
         1062 => {
+            // The server's own message, before what Vitess (PlanetScale's MySQL) adds after it: `
+            // (errno 1062) (sqlstate 23000) (CallerID: …): Sql: "…"`, which holds the statement.
+            let message = message.split_once(" (errno ").map_or(message, |(own, _)| own);
             // The last ` for key '…'`, since the duplicated value comes first and may hold the words.
             let key = message.rsplit_once(" for key '").map(|(_, k)| k.trim_end_matches(['\'', '.']).to_string())?;
             let (table, name) = key.rsplit_once('.').map(|(t, n)| (t.to_string(), n.to_string())).unwrap_or((String::new(), key));
@@ -899,7 +902,7 @@ impl Db {
     }
 
     /// The rows of one Postgres statement as [`Db::rows`] reads them, with a failure told as
-    /// [`Db::script_or_wait`] tells it.
+    /// [`Db::script_or_wait`] tells it, but for a lock waited for, which is a plain failure here.
     #[cfg(feature = "cli")]
     pub(crate) async fn rows_or_breach(&mut self, sql: &str) -> Result<Vec<Row>, Ran> {
         match self {

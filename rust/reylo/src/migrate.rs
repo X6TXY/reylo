@@ -206,7 +206,7 @@ fn code_of(e: &sqlx::Error) -> Option<String> {
     d.code().map(|c| c.into_owned())
 }
 
-/// The database's message, with Postgres's detail after it, as the command line writes them, its
+/// The database's message, with Postgres's detail and hint after it, as the command line writes them, its
 /// code, by which the run tells a lock waited for from another failure, and on Postgres the objects
 /// it names, by which the run tells which constraint a row broke.
 fn failed(e: sqlx::Error) -> reylo_migrate::Error {
@@ -225,8 +225,14 @@ fn failed(e: sqlx::Error) -> reylo_migrate::Error {
             #[allow(unused_mut)]
             let mut message = d.message().to_string();
             #[cfg(feature = "postgres")]
-            if let Some(detail) = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>().and_then(|p| p.detail()) {
-                message = format!("{message} ({detail})");
+            if let Some(p) = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>() {
+                if let Some(detail) = p.detail() {
+                    message = format!("{message} ({detail})");
+                }
+                // The server's hint is often the way out, as the command line writes it.
+                if let Some(hint) = p.hint() {
+                    message = format!("{message}. {hint}");
+                }
             }
             message
         }
