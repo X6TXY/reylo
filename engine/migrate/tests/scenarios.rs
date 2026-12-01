@@ -5605,7 +5605,7 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     let keyed = |name: &str| format!("create table {name} (id int not null, v int, primary key (id), key (v)) engine=myisam;\n");
     let base = [plain("users", "v int"), plain("posts", "v int"), keyed("counts"), keyed("calm"), "create table parts (id int not null, v int, primary key (id), key pv (v)) partition by range (id) (partition p0 values less than (10));\n".to_string()];
     let checked = |name: &str, engine: &str| format!("create table {name} (id int not null, v int, primary key (id), constraint {name}_v check (v < 100)) engine={engine};\n");
-    let base = [&base[..], &[checked("kept", "innodb"), checked("copied", "myisam"), plain("pairs", "a int, b bigint"), "create table indexed (id int not null, v int, w int, primary key (id), key iv (v));\n".to_string(), "create table bare (id int not null, v int, w int, key bv (v));\n".to_string(), "create table child (id int not null, p int, primary key (id), key child_p (p), constraint child_f foreign key (p) references posts (id));\n".to_string()]].concat();
+    let base = [&base[..], &[checked("kept", "innodb"), checked("copied", "myisam"), plain("pairs", "a int, b bigint"), "create table indexed (id int not null, v int, w int, primary key (id), key iv (v));\n".to_string(), "create table bare (id int not null, v int, w int, key bv (v));\n".to_string(), "create table swapping (id int not null, v int, w int, primary key (id), key a (v), key b (w));\n".to_string(), "create table child (id int not null, p int, primary key (id), key child_p (p), constraint child_f foreign key (p) references posts (id));\n".to_string()]].concat();
     p.schema(&base.concat());
     for (n, table) in base.iter().enumerate() {
         p.file(&format!("202601010000{n:02}_base.sql"), table);
@@ -5693,6 +5693,9 @@ async fn a_mysql_change_under_lock_tables_says_what_it_blocks() {
     let parted = |columns: &str, keys: &str| base.concat().replace("create table parts (id int not null, v int, primary key (id), key pv (v))", &format!("create table parts (id int not null, {columns}primary key (id){keys})"));
     tries.push(("parts".into(), "drop index pv, alter column v set default 5".into(), parted("v int default 5, ", ""), None));
     tries.push(("parts".into(), "drop index pv, modify column v bigint".into(), parted("v bigint, ", ""), Some(format!("rewrites parts, copying every row while it blocks reads and writes to it"))));
+    // An earlier statement's index clauses, which MySQL takes together: a rename onto the name it drops.
+    let swapped = base.concat().replace("create table swapping (id int not null, v int, w int, primary key (id), key a (v), key b (w));", "create table swapping (id int not null, v bigint, w int, primary key (id));");
+    tries.push(("swapping".into(), "rename index b to a, drop index a;\nalter table swapping drop index a, modify column v bigint".into(), swapped, Some(format!("rewrites swapping, copying every row while it blocks reads and writes to it"))));
     // On a table without a primary key of its own: an index dropped that isn't the table's, and one added.
     let bare = |keys: &str| base.concat().replace("create table bare (id int not null, v int, w int, key bv (v));", &format!("create table bare (id int not null, v int, w int{keys});"));
     tries.push(("bare".into(), "drop index bv".into(), bare(""), None));

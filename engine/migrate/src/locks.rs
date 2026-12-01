@@ -1039,7 +1039,8 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
     // a check from that the copies keep; and whether one may have of any table.
     let (mut changed, mut renamed, mut unchecked) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let (mut any_changed, mut any_renamed) = (false, false);
-    // The indexes an earlier statement dropped or renamed, as each table's copy takes them.
+    // The indexes each earlier statement dropped or renamed, as one clause list each, which each table's
+    // copy takes as the statement did.
     let mut indexes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for s in statements {
         if !crate::sql::alters_table(s) {
@@ -1074,7 +1075,8 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
             Some(Asks::Unknown) => None,
             Some(Asks::Copy) => copies_rows.then_some(true),
             Some(Asks::Try(t)) => match make_copy(db, &copy, &table, indexes.get(&key)).await {
-                Ok(()) => {
+                Ok(false) => None,
+                Ok(true) => {
                     let answer = match db.script(&t.instant).await {
                         Ok(()) => (!t.in_place).then_some(false),
                         Err(e) if online_refused(&e) => match &t.own {
@@ -1111,7 +1113,8 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
                 None => None,
                 Some(Text::Copy) => copies_rows.then_some(true),
                 Some(Text::Try(tried, own)) => match make_copy(db, &copy, &table, indexes.get(&key)).await {
-                    Ok(()) => {
+                    Ok(false) => None,
+                    Ok(true) => {
                         let answer = match db.script(&tried).await {
                             Ok(()) => (!own).then_some(false),
                             Err(e) => online_refused(&e).then_some(true),
@@ -1134,7 +1137,9 @@ async fn locked_watched(db: &mut Db, m: &Migration, statements: &[crate::sql::St
         if read.unchecks {
             unchecked.insert(key.clone());
         }
-        indexes.entry(key.clone()).or_default().extend(read.indexes.iter().cloned());
+        if !read.indexes.is_empty() {
+            indexes.entry(key.clone()).or_default().push(read.indexes.join(", "));
+        }
         if !(answer == Some(false) && read.neutral) {
             changed.insert(key);
         }
@@ -1183,14 +1188,18 @@ async fn table_id(db: &mut Db, table: &str) -> Option<String> {
     rows.first().map(|r| r.text("id").to_string()).filter(|id| !id.is_empty())
 }
 
-/// Makes an empty copy of `table` named `copy`, with the indexes `changes` drops or renames as an earlier
-/// statement of the file left them; one the copy can't take is left as it is.
-async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<String>>) -> Result<(), Error> {
+/// Makes an empty copy of `table` named `copy`, with its indexes as the earlier statements of the file
+/// that drop or rename them (`changes`, each statement's clauses together) left them. Whether the copy
+/// took them all: where it didn't, it isn't the table, and is dropped.
+async fn make_copy(db: &mut Db, copy: &str, table: &str, changes: Option<&Vec<String>>) -> Result<bool, Error> {
     db.exec(&copy_of(copy, table)).await?;
     for change in changes.into_iter().flatten() {
-        let _ = db.exec(&format!("alter table {copy} {change}")).await;
+        if db.exec(&format!("alter table {copy} {change}")).await.is_err() {
+            db.exec(&format!("drop table {copy}")).await?;
+            return Ok(false);
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Makes an empty copy of `table` named `copy`.
