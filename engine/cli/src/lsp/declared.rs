@@ -14,14 +14,15 @@ use syntax::Dialect;
 /// The most values an enum with no name of its own lists; one with more reads as its base type.
 const MAX_VALUES: usize = 6;
 
-/// A slot's type as declared, then `?` where it may be null.
+/// A slot's type as declared, then `?` where it may be null, around which a type of several words takes parentheses: `(int4 | text)?`, `(jsonb int4?)?`.
 pub(crate) fn slot(dialect: Dialect, ty: &Type, nullable: bool) -> String {
-    format!("{}{}", declared(dialect, ty), if nullable { "?" } else { "" })
-}
-
-/// A type as an author declares it in `dialect`.
-pub(crate) fn declared(dialect: Dialect, ty: &Type) -> String {
-    Renderer { dialect, json: false }.ty(ty)
+    let r = Renderer { dialect, json: false };
+    let written = r.ty(ty);
+    match nullable {
+        true if r.loose(ty) || written.ends_with('?') => format!("({written})?"),
+        true => format!("{written}?"),
+        false => written,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -42,13 +43,15 @@ impl Renderer {
                 if self.dialect == Dialect::Mysql && i.unsigned && label.is_some() { format!("{name} unsigned") } else { name }
             }
             Kind::Decimal(d) => match (d.precision, d.min_scale, d.max_scale) {
+                // ClickHouse's Decimal32(S) and its siblings name their scale alone.
+                (_, Some(min), Some(max)) if min == max && self.dialect == Dialect::ClickHouse && label.is_some_and(|l| l.len() > 7 && l.starts_with("Decimal")) => format!("{}({min})", name()),
                 (Some(p), Some(min), Some(max)) if min == max => format!("{}({p},{min})", name()),
                 (Some(p), None, None) => format!("{}({p})", name()),
                 _ => name(),
             },
             Kind::Text(t) => {
-                // A length counts code points; one in bytes is a length only where the type is declared in bytes, as ClickHouse's FixedString is.
-                let length = t.size.as_ref().filter(|s| s.unit != Some(SizeUnit::Byte) || self.dialect == Dialect::ClickHouse);
+                // A length counts code points; one in bytes is a length only where the type is declared in bytes, as ClickHouse's FixedString is, or names the type, as MySQL's TEXT capacities do.
+                let length = t.size.as_ref().filter(|s| s.unit != Some(SizeUnit::Byte) || self.dialect == Dialect::ClickHouse || (self.dialect == Dialect::Mysql && label == Some("text")));
                 self.sized(name(), label, length)
             }
             Kind::Bytes(b) => self.sized(name(), label, b.size.as_ref()),
@@ -78,9 +81,10 @@ impl Renderer {
                 }
             }
             Kind::Struct(s) => match label {
-                Some(l) => l.to_string(),
-                None if self.clickhouse() => format!("Tuple({})", s.fields.iter().map(|f| format!("{} {}", f.name, self.inner(&f.slot()))).collect::<Vec<_>>().join(", ")),
-                None => {
+                // A row type's name, where a column is declared of it; inside JSON, the object it is written as.
+                Some(l) if !self.json => l.to_string(),
+                None if self.clickhouse() => format!("Tuple({})", self.members(&s.fields)),
+                _ => {
                     let mut fields: Vec<String> = s.fields.iter().map(|f| format!("{}{}: {}", f.name, if f.optional { "?" } else { "" }, self.inner(&f.slot()))).collect();
                     fields.extend(s.extra.as_ref().map(|e| format!("*: {}", self.inner(e))));
                     if fields.is_empty() { "{}".into() } else { format!("{{ {} }}", fields.join(", ")) }
@@ -124,15 +128,28 @@ impl Renderer {
         }
     }
 
-    /// Whether the type reads as words an array's `[]` or a `?` would bind to only the last of.
+    /// Whether the type reads as words an array's `[]` would bind to only the last of: [`Renderer::loose`], and MySQL's `int unsigned`.
     fn spaced(self, ty: &Type) -> bool {
+        self.loose(ty) || matches!(&ty.kind, Kind::Integer(i) if self.dialect == Dialect::Mysql && i.unsigned)
+    }
+
+    /// Whether the type reads as words a `?` would bind to only the last of: a union, a list of values, a JSON value's shape.
+    fn loose(self, ty: &Type) -> bool {
         match &ty.kind {
-            Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => ty.label.is_none(),
+            Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => ty.label.is_none() && !self.clickhouse(),
             Kind::Enum(e) => ty.label.is_none() && e.values.len() > 1 && e.values.len() <= MAX_VALUES,
             Kind::Json(j) => j.content.is_some(),
-            Kind::Integer(i) => self.dialect == Dialect::Mysql && i.unsigned && ty.label.is_some(),
             _ => false,
         }
+    }
+
+    /// A ClickHouse tuple's or Nested's members, each its name and type: ``a UInt8, `odd name` String``.
+    fn members(self, fields: &[reylo_engine_core::types::Field]) -> String {
+        let name = |n: &str| match n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            true => n.to_string(),
+            false => format!("`{}`", n.replace('\\', "\\\\").replace('`', "\\`")),
+        };
+        fields.iter().map(|f| format!("{} {}", name(&f.name), self.inner(&f.slot()))).collect::<Vec<_>>().join(", ")
     }
 
     fn array(self, ty: &Type, a: &ArrayType) -> String {
@@ -149,7 +166,7 @@ impl Renderer {
             }
             // ClickHouse's Nested, an array of its members' tuples: `Nested(a T, b U)`.
             Some("Nested") if self.clickhouse() => match &a.element.ty.kind {
-                Kind::Struct(s) => format!("Nested({})", s.fields.iter().map(|f| format!("{} {}", f.name, self.inner(&f.slot()))).collect::<Vec<_>>().join(", ")),
+                Kind::Struct(s) => format!("Nested({})", self.members(&s.fields)),
                 _ => "Nested".into(),
             },
             // MySQL's SET, which lists its members as an enum does.
@@ -171,9 +188,15 @@ impl Renderer {
 
     /// A name with the length it is declared with, where its declaration takes one: `varchar(255)`, `bpchar(5)`, `FixedString(4)`.
     fn sized(self, name: String, label: Option<&str>, size: Option<&Size>) -> String {
-        // MySQL's TEXT and BLOB are declared by their capacity's name, which the label merges.
+        // MySQL declares a TEXT or a BLOB by its capacity's name, which the label leaves to the size.
         if self.dialect == Dialect::Mysql && matches!(label, Some("text" | "blob")) {
-            return name;
+            let prefix = match size.and_then(|s| s.max) {
+                Some(255) => "tiny",
+                Some(16_777_215) => "medium",
+                Some(4_294_967_295) => "long",
+                _ => "",
+            };
+            return format!("{prefix}{name}");
         }
         match size.and_then(|s| s.exact.or(s.max)) {
             Some(n) if label.is_some() && !name.ends_with(')') => format!("{name}({n})"),
@@ -256,15 +279,32 @@ impl Renderer {
     }
 }
 
-/// A text value as SQL quotes it.
+/// A text value in quotes, on one line: a quote doubled, and a backslash and a control character escaped (`'it''s'`, `'a\nb'`).
 fn quote(v: &str) -> String {
-    format!("'{}'", v.replace('\'', "''"))
+    let mut out = String::from("'");
+    for c in v.chars() {
+        match c {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reylo_engine_core::types::{DecimalType, EnumType, EnumValue, Field, IntegerType, JsonType, TextType, TimeType, UuidType};
+    use reylo_engine_core::types::{DecimalType, EnumType, EnumValue, Field, IntegerType, JsonType, TextType, TimeType, UnionType, UuidType};
+
+    fn declared(dialect: Dialect, ty: &Type) -> String {
+        Renderer { dialect, json: false }.ty(ty)
+    }
 
     fn text(t: TextType) -> Type {
         Type::new(Kind::Text(t))
@@ -297,10 +337,17 @@ mod tests {
         let bits = Type::new(Kind::Array(ArrayType { size: Some(Size::exact(7)), ..ArrayType::of(Slot::non_null(Type::boolean())) })).named("bit");
         assert_eq!(pg(&bits), "bit(7)");
         // A JSON value the statement built keeps its shape; one a CHECK's schema describes doesn't.
-        let posts = Type::array(Slot::non_null(Type::structure(vec![Field::new("title", text(no_nul.clone()).named("text"), false), Field::new("body", text(no_nul).named("text"), true)])));
+        let posts = Type::array(Slot::non_null(Type::structure(vec![Field::new("title", text(no_nul.clone()).named("text"), false), Field::new("body", text(no_nul.clone()).named("text"), true)])));
         assert_eq!(pg(&Type::json_of(Slot::non_null(posts)).named("json")), "json { title: text, body: text? }[]");
         assert_eq!(pg(&Type::json_schema_of(serde_json::json!({ "type": "object" })).named("jsonb")), "jsonb");
         assert_eq!(slot(Dialect::Postgres, &Type::new(Kind::Json(JsonType::default())).named("jsonb"), true), "jsonb?");
+        // A row type is its name where a column holds it, and its fields inside JSON.
+        let address = Type::structure(vec![Field::new("street", text(no_nul.clone()).named("text"), true)]).named("public.address");
+        assert_eq!(pg(&address), "public.address");
+        assert_eq!(pg(&Type::json_of(Slot::non_null(Type::array(Slot::non_null(address)))).named("jsonb")), "jsonb { street: text? }[]");
+        // A `?` binds to the whole of a type of several words.
+        assert_eq!(slot(Dialect::Postgres, &Type::json_of(Slot::nullable(Type::integer(32).named("int4"))).named("jsonb"), true), "(jsonb int4?)?");
+        assert_eq!(slot(Dialect::Postgres, &checked, true), "('active' | 'it''s')?");
     }
 
     #[test]
@@ -324,6 +371,10 @@ mod tests {
         let utf8 = |size: Size| text(TextType { size: Some(size), ..TextType::default() });
         assert_eq!(my(&utf8(Size::at_most(255)).named("varchar")), "varchar(255)");
         assert_eq!(my(&utf8(Size::bytes_at_most(65535)).named("text")), "text");
+        assert_eq!(my(&utf8(Size::bytes_at_most(255)).named("text")), "tinytext");
+        assert_eq!(my(&Type::new(Kind::Bytes(reylo_engine_core::types::BytesType { size: Some(Size::at_most(16_777_215)), media_type: None })).named("blob")), "mediumblob");
+        assert_eq!(slot(Dialect::Mysql, &Type::new(Kind::Union(UnionType { members: vec![Type::integer(32).named("int"), Type::integer(64).named("bigint")] })), true), "(int | bigint)?");
+        assert_eq!(slot(Dialect::Mysql, &Type::unsigned(32).named("int"), true), "int unsigned?");
         assert_eq!(my(&Type::decimal(DecimalType { precision: Some(10), min_scale: Some(2), max_scale: Some(2), ..DecimalType::default() }).named("decimal")), "decimal(10,2)");
         assert_eq!(my(&Type::unsigned(8).named("tinyint")), "tinyint unsigned");
         assert_eq!(my(&Type::integer(32)), "int");
@@ -345,5 +396,10 @@ mod tests {
         assert_eq!(ch(&Type::text_of(vec!["admin".into(), "member".into()]).named("Enum8")), "Enum8('admin', 'member')");
         assert_eq!(ch(&Type::new(Kind::Instant(reylo_engine_core::types::InstantType { tick: "1/1000".into(), ..Default::default() })).named("DateTime64")), "DateTime64(3)");
         assert_eq!(ch(&Type::structure(vec![Field::new("x", Type::double().named("Float64"), false), Field::new("label", string(), true)])), "Tuple(x Float64, label Nullable(String))");
+        assert_eq!(ch(&Type::structure(vec![Field::new("a.b", Type::unsigned(8).named("UInt8"), false), Field::new("c`d", string(), false)])), "Tuple(`a.b` UInt8, `c\\`d` String)");
+        assert_eq!(ch(&Type::decimal(DecimalType { precision: Some(9), min_scale: Some(4), max_scale: Some(4), ..DecimalType::default() }).named("Decimal32")), "Decimal32(4)");
+        assert_eq!(ch(&Type::decimal(DecimalType { precision: Some(18), min_scale: Some(6), max_scale: Some(6), ..DecimalType::default() }).named("Decimal")), "Decimal(18,6)");
+        assert_eq!(slot(Dialect::ClickHouse, &Type::new(Kind::Union(UnionType { members: vec![Type::unsigned(8).named("UInt8"), string()] })), true), "Variant(UInt8, String)?");
+        assert_eq!(ch(&Type::text_of(vec!["a\nb".into(), "o'p".into()]).named("Enum8")), "Enum8('a\\nb', 'o''p')");
     }
 }

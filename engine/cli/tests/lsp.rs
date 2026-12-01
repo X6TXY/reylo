@@ -568,7 +568,8 @@ fn a_column_reads_as_declared_in_every_hover_on_postgres() {
     let built = format!("select u.id, (select json_agg(json_build_object('title', p.title, 'body', p.body)) from {posts} p where p.author_id = u.id) as posts from {users} u\n");
     client.change(&uri, 200, &built);
     let summary = client.hover_until(&uri, &built, "select", |v| v.contains("posts:"));
-    assert!(sql_lines(&summary).any(|l| l.starts_with("posts: json") && l.contains("{ title: text, body: text? }[]")), "{summary}");
+    // The subquery's aggregate is NULL where there are no rows, and the parentheses keep that `?` off the shape.
+    assert!(sql_lines(&summary).any(|l| l == "posts: (json { title: text, body: text? }[])?"), "{summary}");
     assert!(!summary.contains("¬NUL"), "{summary}");
 
     let typo = format!("select u.nmae from {users} u\n");
