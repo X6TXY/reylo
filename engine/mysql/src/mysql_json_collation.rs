@@ -149,10 +149,11 @@ fn under(tree: &Tree, parents: &[Option<NodeId>], id: NodeId, wanted: &str) -> b
 /// Whether two names may be one to MySQL, which compares names by utf8mb3_general_ci's case
 /// mapping. Folding every letter's case, beyond ASCII, makes names one where MySQL does: `Ä` names
 /// `ä`, and the Kelvin sign names `k`. Unicode lowers `İ` to `i` and a combining dot, where MySQL
-/// lowers it to `i`, so the dot is dropped. Where the two foldings differ otherwise, this one makes
-/// more names one than MySQL, which only refuses more.
+/// lowers it to `i`, so the dot is dropped. MySQL also writes a character past the Basic
+/// Multilingual Plane as `?` in a name, so `x😀` and `x?` are one. Where the two foldings differ
+/// otherwise, this one makes more names one than MySQL, which only refuses more.
 fn same(a: &str, b: &str) -> bool {
-    let fold = |s: &str| s.chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).filter(|&c| c != '\u{0307}').collect::<String>();
+    let fold = |s: &str| s.chars().map(|c| if c > '\u{FFFF}' { '?' } else { c }).flat_map(char::to_uppercase).flat_map(char::to_lowercase).filter(|&c| c != '\u{0307}').collect::<String>();
     fold(a) == fold(b)
 }
 
@@ -305,9 +306,10 @@ fn projected(tree: &Tree, parents: &[Option<NodeId>], field: NodeId) -> bool {
                 collect_leaves(tree, collapse(tree, expr), &mut leaves);
             }
         }
-        // MySQL reads a quoted alias's escapes and drops its leading space, so only a plain name is
-        // one whose every spelling this can tell apart.
-        leaves.last().map(|&l| tree.slice(l)).filter(|text| !text.starts_with(['\'', '"'])).map(unquote).filter(|name| !name.is_empty() && name.chars().all(|c| !c.is_whitespace() && !c.is_control() && c != '\\'))
+        // MySQL reads a quoted alias's escapes, drops its leading space and keeps its first 256 bytes,
+        // so only a plain name, no longer than a column's 64 characters, is one whose every spelling
+        // this can tell apart.
+        leaves.last().map(|&l| tree.slice(l)).filter(|text| !text.starts_with(['\'', '"'])).map(unquote).filter(|name| !name.is_empty() && name.chars().count() <= 64 && name.chars().all(|c| !c.is_whitespace() && !c.is_control() && c != '\\'))
     };
     let Some(select) = std::iter::successors(Some(field), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "SelectStmt") else { return false };
     // The SELECT is the statement's, past a WITH clause, or the rows an INSERT or a REPLACE writes.
@@ -444,6 +446,7 @@ mod tests {
             "select j.v as 'x' from # j order by x",
             "select j.v as `Ä` from # j order by ä",
             "select j.v as ' x' from # j order by x",
+            "select j.v as `x\u{1F600}` from # j order by `x?`",
             "select j.v as `\\x` from # j order by x",
             "select j.v as \"x\" from # j order by y",
             "select * from # j order by n",
@@ -480,6 +483,12 @@ mod tests {
         let tree = syntax::mysql::parse_tree("select j.n from json_table(?, '$' columns (`ä` varchar(9) path '$', k varchar(9) path '$.k', title varchar(9) path '$.t', n int path '$.n')) j where j.`Ä` = 'a' or j.`\u{212A}` = 'a' or j.`t\u{130}tle` = 'a'");
         assert!(tree.errors.is_empty(), "{:?}", tree.errors);
         assert_eq!(refusals(&tree, &|_| false).iter().map(|r| r.column.as_str()).collect::<Vec<_>>(), ["ä", "k", "title"]);
+        let tree = syntax::mysql::parse_tree("select j.n from json_table(?, '$' columns (`x\u{1F600}` varchar(9) path '$', n int path '$.n')) j where j.`x\u{1F389}` = 'a' or j.`x?` = 'a'");
+        assert_eq!(refusals(&tree, &|_| false).len(), 2);
+        let long = "a".repeat(300);
+        let sql = format!("select j.v as `{long}` from json_table(?, '$' columns (v varchar(9) path '$')) j order by `{}`", &long[..256]);
+        let tree = syntax::mysql::parse_tree(&sql);
+        assert_eq!(refusals(&tree, &|_| false).len(), 1);
     }
 
     #[test]
