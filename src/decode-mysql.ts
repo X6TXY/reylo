@@ -193,15 +193,6 @@ const preparesKey = (m: AnyClient): object => m.pool ?? m.connection ?? m;
  * is read, up to its first quote: mariadb's message adds the statement, and a server's message
  * quotes values, as "Duplicate entry '…'" does.
  */
-/**
- * Whether a statement of no values may read the session's diagnostics: it names warnings, errors,
- * diagnostics, @@warning_count or @@error_count anywhere, as SHOW COUNT(*) WARNINGS and GET
- * DIAGNOSTICS do. MySQL prepares none of those, and preparing one would clear the conditions it
- * reads. Such a statement goes to query(), which writes nothing into a statement of no values, so a
- * word that only looks like one costs nothing.
- */
-const mayReadDiagnostics = (text: string, values: unknown[]) => values.length === 0 && /\b(?:warnings|errors|diagnostics|warning_count|error_count)\b/i.test(text);
-
 const isPrepareRefusal = (e: unknown) => e instanceof Error && /^[^'"]*\bCOM_STMT_PREPARE\b/.test(String((e as { sqlMessage?: unknown }).sqlMessage ?? e.message));
 
 /** The read of how a session reads a statement's text: its sql_mode, and character_set_client, the charset it reads the text in. */
@@ -650,7 +641,7 @@ export async function mariadb(c: AnyClient, text: string, values: unknown[], col
   // where it has the statement prepared already, so one run could overtake another: each run on a
   // connection waits for the one before it to answer, and keeps its turn through a retry on query().
   const result: unknown =
-    typeof c.execute === "function" && !refusesPrepares.has(key) && !mayReadDiagnostics(text, values)
+    typeof c.execute === "function" && !refusesPrepares.has(key)
       ? await inTurn(pool ? undefined : c, true, async (handed) => {
           try {
             // A run before this one may have found that the server refuses prepared statements.

@@ -227,8 +227,6 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     let numbered = lex::rewrite(sql, lexed, Target::Numbered);
     let rewritten = lex::rewrite(sql, lexed, Target::Question);
     let functions: Vec<(&str, i32)> = extras.total.iter().map(|f| (f.name.as_str(), f.arity)).collect();
-    let (triggers, replay) = replayed(ddl);
-    let skipping = skipping_triggers(&triggers);
     let listed = listed(extras.host.as_deref());
     // libSQL's `ALTER TABLE t ALTER COLUMN c TO <definition>` is prepared as the RENAME COLUMN of
     // the same column, which SQLite has, to a name no table has: it prepares where libSQL's does,
@@ -238,10 +236,11 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         Some((stand_in, _)) => (stand_in.as_str(), stand_in.as_str()),
         None => (numbered.sql.as_str(), rewritten.sql.as_str()),
     };
-    let t = match tree::analyze(&replay, prepared, sent, &functions, listed.as_deref()) {
+    let t = match tree::analyze(ddl, prepared, sent, &functions, listed.as_deref()) {
         Ok(t) => t,
         Err(message) => return failed(bare(sql, lexed, Dialect::Sqlite, vec![diag(message, 0, sql.trim_end().len(), 6)])),
     };
+    let skipping = skipping_triggers(&t.triggers);
     let mut diagnostics = Vec::new();
     if let Some(err) = &t.error {
         // An offset into the stand-in past its RENAME is one character past the ALTER it replaced.
@@ -257,9 +256,10 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         };
         let message = match (&err.missing_function, &err.missing_schema) {
             // The embedded SQLite has the function; the SQLite the statement will run on does not.
+            // A call in the statement is named as the statement spells it.
             (Some(name), _) => match &err.view {
                 Some(view) => format!("no such function: {name} on this database's SQLite (the view {view} calls it)"),
-                None => format!("no such function: {name} on this database's SQLite"),
+                None => format!("no such function: {} on this database's SQLite", sql.get(start..start + length).filter(|w| w.eq_ignore_ascii_case(name)).unwrap_or(name)),
             },
             // The replay holds the database file's own schema. An ATTACH is an act of the
             // application's connection at run time, and nothing in the file names it.
@@ -293,8 +293,33 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     // only the built-in constructors, which a function the host registers under the name overrides
     // (`Extras::function`). The host's list names the built-ins with any argument count (-1).
     let registered = |name: &str| extras.total.iter().any(|f| f.name.eq_ignore_ascii_case(name)) || extras.host.iter().flatten().any(|f| f.name.eq_ignore_ascii_case(name) && f.arity >= 0);
+    // Read from the tree, which holds a view's calls too: SQLite prepared the `?n` rewrite, which
+    // each call's offset maps back through.
+    // A call in a view runs only where SQLite runs it: in a result column the statement reads,
+    // and never certainly in a view the view reads or in a view's ORDER BY.
     let constructors: Vec<&str> = ["json_object", "jsonb_object"].into_iter().filter(|n| !registered(n)).collect();
-    diagnostics.extend(crate::analysis::odd_pairs(sql, lexed, &constructors));
+    let mut read: HashSet<(i64, i64)> = HashSet::new();
+    t.each_node(&mut |n, _| {
+        if n.op == "column" {
+            read.insert((n.cursor, n.index));
+        }
+    });
+    let mut calls = Vec::new();
+    // An EXPLAIN runs nothing of the statement it explains.
+    let explained = matches!(&statement, lex::Statement::Command(kind) if kind == "explain");
+    t.each_node(&mut |n, view| {
+        if explained {
+            return;
+        }
+        let Some(name) = n.name.as_deref().filter(|name| n.op == "function" && constructors.contains(name)) else { return };
+        if view.is_some_and(|v| v.maybe || v.column.is_some_and(|c| !read.contains(&(v.cursor, c as i64)))) {
+            return;
+        }
+        // A quoted name's offset is its opening quote's.
+        let at = n.at.map(|at| numbered.to_original(at)).map(|start| (start, name.len() + if sql[start..].starts_with(['"', '`', '[']) { 2 } else { 0 }));
+        calls.push(crate::analysis::PairedCall { name: name.to_string(), count: n.args.len(), variadic: false, at, view: view.map(|v| v.name.to_string()) });
+    });
+    diagnostics.extend(crate::analysis::odd_pairs(sql, &calls));
     // A parameter as a whole sort or group key is an error; the rest is typed all the same.
     diagnostics.extend(constant_keys(sql, lexed, &t));
     // An INSERT that leaves out a column that refuses NULL and has no default: SQLite prepares it
@@ -313,7 +338,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     if let lex::Statement::Command(kind) = statement {
         let columns: Vec<Column> = t.columns.iter().map(|c| Column::new(c.name.clone(), Type::unknown(), true)).collect();
         let cardinality = if columns.is_empty() { Cardinality::None } else { Cardinality::Many };
-        let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind);
+        let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind, t.pragma.as_ref());
         let analysis = Analysis {
             kind: Some(StatementKind::of(&kind)),
             comment: None,
@@ -406,16 +431,6 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     SqliteAnalysis { analysis, declared: t.columns.iter().map(|c| c.declared.clone()).collect(), readonly: t.readonly, unique_keys, booleans }
 }
 
-/// The schema's triggers, and what the engine replays of the schema. Triggers are not replayed (a
-/// body may call a function only the application registers); their headers say which statements a
-/// trigger can skip a row of. An INSTEAD OF trigger is replayed with an empty body, which is what
-/// lets a write to its view through.
-fn replayed(ddl: &[String]) -> (Vec<String>, Vec<String>) {
-    let (triggers, mut replay): (Vec<String>, Vec<String>) = ddl.iter().cloned().partition(|s| trigger_header(s).is_some());
-    replay.extend(triggers.iter().filter_map(|s| instead_of_stub(s)));
-    (triggers, replay)
-}
-
 /// The host's functions as the walker takes them.
 fn listed(host: Option<&[HostFunction]>) -> Option<Vec<tree::Listed<'_>>> {
     host.map(|host| host.iter().map(|f| (f.name.as_str(), f.arity, f.kind)).collect())
@@ -434,9 +449,8 @@ pub(crate) fn may_cascade(analysis: &Analysis, host: &Host) -> Lazy<bool> {
     let (Ok(rows), functions) = (schema?, functions?) else { return Some(true) };
     let ddl: Vec<String> = rows.iter().filter_map(|r| r.first().and_then(as_str)).map(String::from).collect();
     let host_functions = functions.ok().and_then(|rows| host_functions(&rows));
-    let (_, replay) = replayed(&ddl);
     let sql = &analysis.rewritten.sql;
-    let Ok(t) = tree::analyze(&replay, sql, sql, &[], listed(host_functions.as_deref()).as_deref()) else { return Some(true) };
+    let Ok(t) = tree::analyze(&ddl, sql, sql, &[], listed(host_functions.as_deref()).as_deref()) else { return Some(true) };
     let Some(dml) = t.dml.as_ref() else { return Some(true) };
     let replaces = |info: &tree::TableInfo| match dml.on_error.as_str() {
         "replace" => true,
@@ -1496,104 +1510,24 @@ fn words(sql: &str) -> Vec<(String, bool, usize)> {
     out
 }
 
-/// A `CREATE TRIGGER` statement's timing (`before`, `after`, `instead`), event (`insert`,
-/// `update`, `delete`) and table, the table in ASCII lowercase, as SQLite compares names; `None`
-/// for any other statement.
-fn trigger_header(sql: &str) -> Option<(String, String, String)> {
-    // Most of a schema is tables and indexes, which need no reading here.
-    if !sql.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"trigger")) {
-        return None;
-    }
-    let words = words(sql);
-    let keyword = |i: usize| words.get(i).filter(|(_, quoted, _)| !quoted).map(|(w, _, _)| w.to_ascii_lowercase());
-    // Steps over the next word when it is one of the keywords `want`.
-    let take = |i: &mut usize, want: &[&str]| {
-        let hit = keyword(*i).is_some_and(|w| want.contains(&w.as_str()));
-        if hit {
-            *i += 1;
-        }
-        hit
-    };
-    let mut i = 0;
-    if !take(&mut i, &["create"]) {
-        return None;
-    }
-    take(&mut i, &["temp", "temporary"]);
-    if !take(&mut i, &["trigger"]) {
-        return None;
-    }
-    if take(&mut i, &["if"]) {
-        take(&mut i, &["not"]);
-        take(&mut i, &["exists"]);
-    }
-    // The trigger's name, with its schema when it has one.
-    i += 1;
-    if take(&mut i, &["."]) {
-        i += 1;
-    }
-    let timing = if take(&mut i, &["before"]) {
-        "before"
-    } else if take(&mut i, &["after"]) {
-        "after"
-    } else if take(&mut i, &["instead"]) {
-        take(&mut i, &["of"]);
-        "instead"
-    } else {
-        // "If no timing is specified, BEFORE is the default."
-        "before"
-    };
-    let event = keyword(i)?;
-    // `UPDATE OF a, b ON t`: the first ON that is no quoted column name.
-    let on = (i..words.len()).find(|j| keyword(*j).as_deref() == Some("on"))?;
-    let mut table = &words.get(on + 1)?.0;
-    if keyword(on + 2).as_deref() == Some(".") {
-        table = &words.get(on + 3)?.0;
-    }
-    Some((timing.to_string(), event, table.to_ascii_lowercase()))
-}
-
-/// An INSTEAD OF trigger with an empty body: its header up to its WHEN or its BEGIN, either of
-/// which may call a function only the application registers. Replayed, it lets a write to its
-/// view through as SQLite does, which refuses a write to a view with no INSTEAD OF trigger for it
-/// (`UPDATE OF a` only for the columns it names); a WHEN only decides at run time whether the body
-/// runs. `None` for any other statement.
-fn instead_of_stub(sql: &str) -> Option<String> {
-    let (timing, _, _) = trigger_header(sql)?;
-    if timing != "instead" {
-        return None;
-    }
-    let words = words(sql);
-    let keyword = |w: &(String, bool, usize)| !w.1 && (w.0.eq_ignore_ascii_case("when") || w.0.eq_ignore_ascii_case("begin"));
-    let on = words.iter().position(|w| !w.1 && w.0.eq_ignore_ascii_case("on"))?;
-    // Past the view's name, with its schema when it has one.
-    let after = if words.get(on + 2).is_some_and(|w| !w.1 && w.0 == ".") { on + 4 } else { on + 2 };
-    let body = words.iter().skip(after).find(|w| keyword(w))?.2;
-    let header: String = sql.chars().take(body).collect();
-    // On a line of its own: the header may end in a `--` comment.
-    Some(format!("{}\nBEGIN SELECT 1; END", header.trim_end()))
-}
-
 /// The events of a row trigger, as bits: Postgres's `pg_trigger.tgtype` values, which the two
 /// proofs have always shared.
 const TRIGGER_ROW_INSERT: i32 = 4;
 const TRIGGER_ROW_DELETE: i32 = 8;
 const TRIGGER_ROW_UPDATE: i32 = 16;
 
-/// The events per table that some BEFORE or INSTEAD OF trigger fires on.
-fn skipping_triggers(triggers: &[String]) -> HashMap<String, i32> {
+/// The events per table, in ASCII lowercase as SQLite compares names, that some BEFORE or INSTEAD
+/// OF trigger fires on, as SQLite parsed the schema's triggers.
+fn skipping_triggers(triggers: &[tree::TriggerInfo]) -> HashMap<String, i32> {
     let mut out: HashMap<String, i32> = HashMap::new();
-    for sql in triggers {
-        let Some((timing, event, table)) = trigger_header(sql) else { continue };
-        if timing == "after" {
-            continue;
-        }
-        let bit = match event.as_str() {
+    for trigger in triggers.iter().filter(|t| t.timing != "after") {
+        let bit = match trigger.event.as_str() {
             "insert" => TRIGGER_ROW_INSERT,
             "update" => TRIGGER_ROW_UPDATE,
             "delete" => TRIGGER_ROW_DELETE,
             _ => TRIGGER_ROW_INSERT | TRIGGER_ROW_UPDATE | TRIGGER_ROW_DELETE,
         };
-        *out.entry(table).or_default() |= bit;
+        *out.entry(trigger.table.to_ascii_lowercase()).or_default() |= bit;
     }
     out
 }
@@ -4976,6 +4910,83 @@ mod tests {
     }
 
     #[test]
+    fn a_json_object_of_an_odd_count_is_an_error_where_sqlite_runs_it() {
+        let schema: Vec<String> = [
+            "create table t (id integer primary key, name text)",
+            "create view inner_v as select json_object('a') as j, id from t",
+            "create view outer_v as select j, id from inner_v",
+            "create view ordered as select id from t order by json_object('a')",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let odd = |sql: &str| analyze_ddl(sql, &schema, &Extras::default()).analysis.diagnostics.iter().filter(|d| d.code == 15).count();
+        // A CREATE TABLE ... AS runs its SELECT as it makes the table, and an EXPLAIN runs nothing.
+        assert_eq!(odd("create table copied as select json_object('a') as j"), 1);
+        assert_eq!(odd("explain create table copied as select json_object('a') as j"), 0);
+        assert_eq!(odd("explain select json_object('a') as j"), 0);
+        // A view's call runs where the statement reads its column; a view a view reads, and a
+        // view's ORDER BY, SQLite may leave out.
+        assert_eq!(odd("select j from inner_v"), 1);
+        assert_eq!(odd("select id from inner_v"), 0);
+        assert_eq!(odd("select count(*) as n from outer_v"), 0);
+        assert_eq!(odd("select id from ordered"), 0);
+    }
+
+    #[test]
+    fn a_table_valued_function_is_no_virtual_table_of_the_schemas() {
+        let schema = vec!["create table t (id integer primary key)".to_string()];
+        for sql in ["select value from json_each('[1,2]')", "select name from pragma_table_info('t')"] {
+            let capabilities = analyze_ddl(sql, &schema, &Extras::default()).analysis.capabilities.unwrap();
+            assert!(!capabilities.external && !capabilities.ddl, "{sql}: {capabilities:?}");
+        }
+    }
+
+    #[test]
+    fn a_triggers_header_is_read_whatever_stops_the_replay_making_it() {
+        let read = |schema: &[&str], sql: &str| {
+            let schema: Vec<String> = schema.iter().map(|s| s.to_string()).collect();
+            let a = analyze_ddl(sql, &schema, &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            a.cardinality
+        };
+        let table = "create table t (id integer primary key, name text)";
+        let fts = ["CREATE VIRTUAL TABLE docs using fts5(body)", "CREATE TABLE 'docs_content'(id INTEGER PRIMARY KEY, c0)", table];
+        // On a shadow table, which SQLite makes with defensive mode off: RAISE(IGNORE) returns no row.
+        let shadow = "create trigger skip before insert on docs_content when new.c0 = 'x' begin select raise(ignore); end";
+        assert_eq!(read(&[fts[0], fts[1], shadow], "insert into docs_content (id, c0) values (:id, :c) returning id"), "at_most_one");
+        // One that writes a shadow table, and one whose body this SQLite does not parse.
+        for body in ["insert into docs_content (id) values (1)", "frobnicate new.name"] {
+            let trigger = format!("create trigger skip before insert on t begin {body}; end");
+            assert_eq!(read(&[fts[0], fts[1], fts[2], &trigger], "insert into t (name) values (:n) returning id"), "at_most_one", "{body}");
+        }
+        // A trigger the replay could not make is no failed step: another error stands alone.
+        let failing: Vec<String> = [fts[0], fts[1], shadow].iter().map(|s| s.to_string()).collect();
+        assert_eq!(analyze_ddl("select nope from docs_content", &failing, &Extras::default()).analysis.diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["no such column: nope"]);
+        // An INSTEAD OF trigger lets a write to its view through all the same.
+        let view = "create view v as select id, name from t";
+        assert_eq!(read(&[table, view, "create trigger ins instead of insert on v begin frobnicate new.name; end"], "insert into v (name) values (:n)"), "none");
+    }
+
+    #[test]
+    fn a_trigger_is_read_after_a_step_that_failed_once_it_changed_the_schema() {
+        // A virtual table of a module the replay lacks fails after it has changed the schema,
+        // which SQLite then unloads: the triggers are still read, and a BEFORE trigger may skip the
+        // row an INSERT returns; and their bodies, which call the application's functions, are dropped.
+        let schema: Vec<String> = [
+            "create table books (id integer primary key, title text)",
+            "create trigger skip before insert on books begin select raise(ignore) where app_function(new.title); end",
+            "create virtual table notes using app_module(body)",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let insert = analyze_ddl("insert into books (title) values (:t) returning id", &schema, &Extras::default()).analysis;
+        assert!(insert.diagnostics.is_empty(), "{:?}", insert.diagnostics);
+        assert_eq!(insert.cardinality, "at_most_one");
+    }
+
+    #[test]
     fn a_write_to_a_view_goes_through_its_instead_of_trigger() {
         let schema = vec![
             "create table w (id integer primary key, k text not null, v integer)".to_string(),
@@ -4993,9 +5004,11 @@ mod tests {
         // its type check. A view with no trigger for the write stays read-only.
         assert_eq!(analysis("update wv set k = :k").diagnostics.first().map(|d| d.message.as_str()), Some("cannot modify wv because it is a view"));
         assert_eq!(analysis("delete from wv").diagnostics.first().map(|d| d.message.as_str()), Some("cannot modify wv because it is a view"));
-        assert_eq!(instead_of_stub("create trigger t before insert on w begin select 1; end"), None);
-        assert_eq!(instead_of_stub(&schema[3]).as_deref(), Some("create trigger \"wv update\" instead of update of v on main.wv\nBEGIN SELECT 1; END"));
-        assert_eq!(instead_of_stub("CREATE TRIGGER x INSTEAD OF DELETE ON v -- on y\n BEGIN SELECT 1; END").as_deref(), Some("CREATE TRIGGER x INSTEAD OF DELETE ON v -- on y\nBEGIN SELECT 1; END"));
+        // SQLite reads the header however it is written: a comment that names another table, a
+        // keyword for a name, a schema.
+        let mut written = schema.clone();
+        written.push("CREATE TRIGGER main.\"before\" /* on w */ INSTEAD OF DELETE ON wv -- on w\n BEGIN DELETE FROM w WHERE id = old.id; END".to_string());
+        assert!(analyze_ddl("delete from wv where id = :id", &written, &Extras::default()).analysis.diagnostics.is_empty());
     }
 
     #[test]
@@ -5561,10 +5574,6 @@ mod tests {
         // trigger whose name or column list holds a keyword.
         assert_eq!(a("insert into books (title) values (:t) returning id").cardinality, "at_most_one");
         assert_eq!(a("insert into \"My Table\" (v) values (:v) returning id").cardinality, "at_most_one");
-        assert_eq!(trigger_header(&schema[5]), Some(("before".into(), "insert".into(), "books".into())));
-        assert_eq!(trigger_header(&schema[7]), Some(("after".into(), "update".into(), "my table".into())));
-        assert_eq!(trigger_header("CREATE TRIGGER main.\"before\" /* on x */ INSTEAD OF DELETE ON v -- on y\n BEGIN SELECT 1; END"), Some(("instead".into(), "delete".into(), "v".into())));
-        assert_eq!(trigger_header("create table trigger_log (\"on\" text)"), None);
     }
 
     #[test]

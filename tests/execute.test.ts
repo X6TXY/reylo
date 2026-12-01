@@ -1657,14 +1657,14 @@ test("mysql: mariadb's execute(), which throws inside the driver on a BigInt bel
   assert.deepEqual(written, [[-(2n ** 63n) - 1n]]);
 });
 
-test("mysql: runs on one mariadb connection keep their order through the first refusal of a prepared statement, and a statement that reads the session's diagnostics takes query()", async () => {
+test("mysql: runs on one mariadb connection keep their order through the first refusal of a prepared statement, and every other statement goes to execute(), whatever its words", async () => {
   const refusal = Object.assign(new Error("Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages"), { errno: 1047 });
   const order: unknown[] = [];
   const refusing = { batch: async () => ({}), execute: () => new Promise((_, reject) => setImmediate(() => reject(refusal))), query: async (_options: unknown, values: unknown[]) => (order.push(values[0]), []) };
   const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select :n as n", params: ["n"] };
   await Promise.all([1, 2, 3].map((n) => execute(refusing as never, q, { n })));
   assert.deepEqual(order, [1, 2, 3]);
-  // A statement that reads the session's diagnostics goes to query(), since preparing it would clear them; any other error of execute() is the driver's own, and is never run again.
+  // An error of execute() is the driver's own, and is never run again; no word in a statement or its file's name sends it to query().
   const calls: string[] = [];
   const signalled = Object.assign(new Error("This command is not supported in the prepared statement protocol yet"), { errno: 1295 });
   const conn = {
@@ -1672,10 +1672,10 @@ test("mysql: runs on one mariadb connection keep their order through the first r
     execute: async (options: { sql: string }) => (calls.push(`execute ${options.sql}`), options.sql.startsWith("call") ? Promise.reject(signalled) : []),
     query: async (options: { sql: string }) => (calls.push(`query ${options.sql}`), []),
   };
-  await execute(conn as never, { dialect: "mysql", sql: "-- after the insert\nshow count(*) warnings", params: [] }, {});
+  await execute(conn as never, { dialect: "mysql", sql: "select errors from builds", params: [], source: "queries/list-errors.sql", sqlcommenter: true }, {});
   await assert.rejects(execute(conn as never, { dialect: "mysql", sql: "call writes_then_signals()", params: [] }, {}) as Promise<unknown>, (e) => e === signalled);
   await execute(conn as never, q, { n: 1 });
-  assert.deepEqual(calls, ["query -- after the insert\nshow count(*) warnings", "execute call writes_then_signals()", "execute select ? as n"]);
+  assert.deepEqual(calls, ["execute select errors from builds /*file='queries%2Flist-errors.sql'*/", "execute call writes_then_signals()", "execute select ? as n"]);
 });
 
 test("mysql: through mariadb's execute(), a row of objects keeps its value of a name as the last column of that name gave it, whatever an earlier column of that name was", async () => {
@@ -1731,16 +1731,20 @@ test("mysql: mariadb's execute() runs a statement on an app's pool made with nam
     try {
       await execute(pool, ins, { id: 1, s: "ada" });
       assert.deepEqual(plain((await execute(pool, all, {})) as object[]), [{ s: "ada" }]);
-      // SHOW COUNT(*) WARNINGS reads the warnings of the statement before it, which preparing it would clear.
+      // MySQL prepares no statement that reads the session's diagnostics, so one defined by hand is refused as on mysql2.
       const conn = await pool.getConnection();
       try {
         for (const sql of ["show count(*) warnings", "show /* inspect */ count(*)warnings", "select @@session.warning_count"]) {
-          await conn.query("select cast('x' as signed)");
-          assert.deepEqual(plain((await execute(conn, { dialect: "mysql", sql, params: [] }, {})) as object[]).map((row) => Object.values(row).map((v) => BigInt(v as bigint))), [[1n]], sql);
+          await assert.rejects(execute(conn, { dialect: "mysql", sql, params: [] }, {}) as Promise<unknown>, (e: { errno?: number }) => e.errno === 1295, sql);
         }
-        // Without values the text goes as it is, with no scan for placeholders that reads its strings as another sql_mode would.
+        // A FLOAT comes back as execute() gives it, whatever words the statement holds.
+        await conn.query("create table warnings (f float)");
+        await conn.query("insert into warnings values (1.1)");
+        assert.deepEqual(plain((await execute(conn, { dialect: "mysql", sql: "select f from warnings", params: [], columns: [["f", "float"]] }, {})) as object[]), [{ f: 1.100000023841858 }]);
+        // Where the driver has no execute(), as mariadb 2, the text goes as it is without values, with no scan for placeholders that reads its strings as another sql_mode would.
         await conn.query("set session sql_mode = 'NO_BACKSLASH_ESCAPES'");
-        assert.deepEqual(plain((await execute(conn, { dialect: "mysql", sql: "select 'warnings\\' as label, 'why?' as marker", params: [], text: "select 'warnings\\' as label, 'why?' as marker", order: [] }, {})) as object[]), [{ label: "warnings\\", marker: "why?" }]);
+        const older = new Proxy(conn, { get: (target, key) => (key === "execute" ? undefined : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+        assert.deepEqual(plain((await execute(older, { dialect: "mysql", sql: "select 'C:\\' as label, 'why?' as marker", params: [], text: "select 'C:\\' as label, 'why?' as marker", order: [] }, {})) as object[]), [{ label: "C:\\", marker: "why?" }]);
         await conn.query("set session sql_mode = default");
       } finally {
         await conn.release();

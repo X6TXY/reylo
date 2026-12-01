@@ -338,25 +338,19 @@ enum Spot {
 
 /// Where the placeholder from `start` to `end`, followed by its cast ending at `cast_end`, stands.
 fn spot(sql: &str, start: usize, cast_end: usize, opaque: &[(usize, usize)]) -> Spot {
-    if in_limit(sql, start) {
+    if in_limit(sql, start, opaque) {
         return Spot::Limit;
     }
     let b = sql.as_bytes();
-    let after = skip_space(b, cast_end);
+    let after = lex::past_blank(sql, cast_end, opaque);
     let word = &sql[after..after + b[after..].iter().take_while(|c| c.is_ascii_alphabetic()).count()];
     if word.eq_ignore_ascii_case("preceding") || word.eq_ignore_ascii_case("following") {
         return Spot::Frame;
     }
-    // Back past spaces to `(` (NTILE's one argument) or to `,` after LAG's or LEAD's first one.
-    let mut i = start;
-    while i > 0 && b[i - 1].is_ascii_whitespace() {
-        i -= 1;
-    }
+    // Back past spaces and comments to `(` (NTILE's one argument) or to `,` after LAG's or LEAD's first one.
+    let i = lex::before_blank(sql, start, opaque);
     let function_before = |open: usize| {
-        let mut e = open;
-        while e > 0 && b[e - 1].is_ascii_whitespace() {
-            e -= 1;
-        }
+        let e = lex::before_blank(sql, open, opaque);
         let mut s = e;
         while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
             s -= 1;
@@ -395,14 +389,9 @@ fn spot(sql: &str, start: usize, cast_end: usize, opaque: &[(usize, usize)]) -> 
 
 /// Whether the placeholder at `start` is a MySQL `LIMIT` or `OFFSET` value, `LIMIT a, b`'s
 /// first included.
-fn in_limit(sql: &str, start: usize) -> bool {
+fn in_limit(sql: &str, start: usize, opaque: &[(usize, usize)]) -> bool {
     let b = sql.as_bytes();
-    let back = |mut i: usize| {
-        while i > 0 && b[i - 1].is_ascii_whitespace() {
-            i -= 1;
-        }
-        i
-    };
+    let back = |i: usize| lex::before_blank(sql, i, opaque);
     let word_before = |end: usize| {
         let mut s = end;
         while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
@@ -414,7 +403,7 @@ fn in_limit(sql: &str, start: usize) -> bool {
     if i > 0 && b[i - 1] == b',' {
         // `LIMIT a, b`: past the comma, the first value and the keyword before it.
         i = back(i - 1);
-        while i > 0 && !b[i - 1].is_ascii_whitespace() && b[i - 1] != b',' {
+        while i > 0 && !b[i - 1].is_ascii_whitespace() && b[i - 1] != b',' && !opaque.iter().any(|&(s, e)| e == i && lex::is_comment(&sql[s..])) {
             i -= 1;
         }
         return word_before(back(i)) == "limit";
@@ -2449,6 +2438,12 @@ mod tests {
         );
         assert_eq!(my("select 1 from t limit :a::int, :b::int"), "select 1 from t limit :a, :b");
         assert_eq!(my("select 1 from t limit 5 offset :o::bigint"), "select 1 from t limit 5 offset :o");
+        // A comment beside the placeholder is no part of where it stands.
+        assert_eq!(my("select 1 from t limit /* page */ :n::int"), "select 1 from t limit /* page */ :n");
+        assert_eq!(my("select 1 limit /* page */5, :n::int"), "select 1 limit /* page */5, :n");
+        assert_eq!(my("select 1 from t limit 5 -- size\n offset :o::int"), "select 1 from t limit 5 -- size\n offset :o");
+        assert_eq!(my("select lag(x, /* back */ :n::int) over (order by x), ntile( /* n */ :k::int) over (order by x) from t"), "select lag(x, /* back */ :n) over (order by x), ntile( /* n */ :k) over (order by x) from t");
+        assert_eq!(my("select sum(x) over (order by x rows :n::int /* x */ preceding) from t"), "select sum(x) over (order by x rows :n /* x */ preceding) from t");
         assert_eq!(my("select :a::text, :b::varchar(20), :c::datetime, :d::double precision, :e::json, :f::int unsigned, ?::date, :u::uuid"), "select :a, :b, CAST(:c AS DATETIME(6)), CAST(:d AS DOUBLE), CAST(:e AS JSON), CAST(:f AS UNSIGNED), CAST(? AS DATE), :u");
         // A text cast is the bare placeholder, which takes the collation of the column it meets,
         // where a CAST to CHAR would take the connection's and fail the comparison; the

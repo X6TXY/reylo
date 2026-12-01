@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { execute, type QueryModule } from "./run.ts";
 import { renderParamType, renderType } from "../src/render.ts";
-import { coerce, coercePostgres, columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, rowMasks, scalarKind, textDecoder, withinDimensions, writeJson } from "../src/values.ts";
+import { coerce, coercePostgres, columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, rowMasks, scalarKind, textDecoder, withinDimensions, utf8, writeJson } from "../src/values.ts";
 import { withBases, type EngineType } from "../src/engine-type.ts";
 import { array, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
 import type { Columns } from "../src/values.ts";
@@ -1108,4 +1108,9 @@ test("a driver's own array of JSON keeps its levels where each JSON value is sti
   assert.throws(() => withinDimensions(coercePostgres("json[]", [["1"]], "docs", ",", "text"), "json[]", "docs", undefined, true), /Column "docs" holds an array of 2 dimensions/);
   // Bun.sql's own decoder gives each JSON value decoded, so a JSON string that looks like a number stays a string.
   assert.deepEqual(coercePostgres("json[]", [["1"], { k: "2" }], "docs", ",", "decoded"), [["1"], { k: "2" }]);
+});
+
+test("bytes as text keep a leading U+FEFF, as the server's text has it, with a Buffer or without", () => {
+  const bytes = Uint8Array.of(0xef, 0xbb, 0xbf, 0x61);
+  for (const v of [Buffer.from(bytes), bytes]) assert.equal(utf8(v), "\uFEFFa");
 });

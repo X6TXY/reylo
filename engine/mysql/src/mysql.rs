@@ -377,9 +377,11 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     if let Some(statement) = &parsed {
         const JSON: u32 = 245;
         let whole = crate::mysql_params::written_whole(statement, &names);
+        // The statement as it is sent, whose comments the lexer reads as it reads the author's.
+        let sent = lex::lex(&rewritten.sql, Dialect::Mysql).map(|l| l.opaque).unwrap_or_default();
         for (i, name) in rewritten.order.iter().enumerate() {
             let Some(&(_, _, start, end)) = rewritten.spans.get(i) else { continue };
-            if raw.params.get(i).is_none_or(|p| p.r#type != JSON) || whole.contains(name) || cast_to_json(&rewritten.sql, start, end) {
+            if raw.params.get(i).is_none_or(|p| p.r#type != JSON) || whole.contains(name) || cast_to_json(&rewritten.sql, &sent, start, end) {
                 continue;
             }
             let Some(at) = lexed.placeholders.iter().find(|p| &p.name == name) else { continue };
@@ -624,19 +626,34 @@ const DOCUMENT_FIRST: &[&str] = &[
 ];
 const DOCUMENT_EVERY: &[&str] = &["json_merge_patch", "json_merge_preserve", "json_overlaps"];
 
-/// Whether the placeholder at `start..end` of the statement as written is, whole, an argument a
-/// JSON function reads as a document ([`DOCUMENT_FIRST`], [`DOCUMENT_EVERY`]), or the array of a
-/// `MEMBER OF`. By the text, outside what the lexer skipped as strings, names and comments
-/// (`opaque`): the call is the one whose `(` encloses the placeholder, named with no blank before
-/// it and no schema, as a built-in is. Anything this does not read is no document.
+/// Whether the placeholder at `start..end` of the statement as written is, under any parentheses
+/// of its own, an argument a JSON function reads as a document ([`DOCUMENT_FIRST`],
+/// [`DOCUMENT_EVERY`]), or the array of a `MEMBER OF`. By the lexer's reading, with the blanks and
+/// comments between words left out, and what it skipped as strings and names (`opaque`) read as
+/// no part of the call: the call is the one whose `(` encloses the placeholder, named with no
+/// schema, as a built-in is (MySQL reads a blank before a JSON function's parenthesis as none).
+/// Anything this does not read is no document.
 fn document_argument(sql: &str, opaque: &[(usize, usize)], start: usize, end: usize) -> bool {
-    let (before, after) = (sql[..start].trim_end(), sql[end..].trim_start());
-    if !(before.ends_with('(') || before.ends_with(',')) || !(after.starts_with(',') || after.starts_with(')')) {
+    let bytes = sql.as_bytes();
+    let (mut start, mut end) = (start, end);
+    // Out of parentheses that hold the placeholder alone: `json_extract((?), …)`.
+    loop {
+        let (before, after) = (lex::before_blank(sql, start, opaque), lex::past_blank(sql, end, opaque));
+        let own = before > 0 && bytes[before - 1] == b'(' && bytes.get(after) == Some(&b')') && {
+            let outer = lex::before_blank(sql, before - 1, opaque);
+            outer == 0 || matches!(bytes[outer - 1], b'(' | b',')
+        };
+        if !own {
+            break;
+        }
+        (start, end) = (before - 1, after + 1);
+    }
+    let (before, after) = (lex::before_blank(sql, start, opaque), lex::past_blank(sql, end, opaque));
+    if before == 0 || !matches!(bytes[before - 1], b'(' | b',') || !matches!(bytes.get(after), Some(b',' | b')')) {
         return false;
     }
     // Back to the `(` that opens the call, over the arguments before this one.
-    let bytes = sql.as_bytes();
-    let (mut i, mut depth, mut index) = (before.len(), 0usize, 0usize);
+    let (mut i, mut depth, mut index) = (before, 0usize, 0usize);
     let open = loop {
         if i == 0 {
             return false;
@@ -654,36 +671,48 @@ fn document_argument(sql: &str, opaque: &[(usize, usize)], start: usize, end: us
             _ => {}
         }
     };
-    let head = &sql[..open];
+    // The word that ends where the text before `at` does, and where it starts.
+    let word_before = |at: usize| {
+        let e = lex::before_blank(sql, at, opaque);
+        let s = sql[..e].trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len();
+        (s, sql[s..e].to_ascii_lowercase())
+    };
     // `value member of (array)`: the array is a document.
-    let mut words = head.split_whitespace().rev();
-    if words.next().is_some_and(|w| w.eq_ignore_ascii_case("of")) && words.next().is_some_and(|w| w.eq_ignore_ascii_case("member")) {
+    let (of_start, of) = word_before(open);
+    if of == "of" && word_before(of_start).1 == "member" {
         return index == 0;
     }
-    let named = head.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-    if named.ends_with('.') {
+    let (name_start, name) = word_before(open);
+    if bytes.get(lex::before_blank(sql, name_start, opaque).wrapping_sub(1)) == Some(&b'.') {
         return false;
     }
-    let name = head[named.len()..].to_ascii_lowercase();
     (index == 0 && DOCUMENT_FIRST.contains(&name.as_str())) || DOCUMENT_EVERY.contains(&name.as_str())
 }
 
 /// Whether the placeholder at `start..end` of the statement is, whole, the operand of a cast to
 /// JSON, under any parentheses: `CAST(? AS JSON)` or `CONVERT(?, JSON)` around it, or the span
 /// itself where it is the whole of what a `::json` cast compiled to, which a cast parameter's is:
-/// `CAST(? AS JSON)`, and `JSON_COMPACT(?)` on MariaDB.
-fn cast_to_json(sql: &str, start: usize, end: usize) -> bool {
+/// `CAST(? AS JSON)`, and `JSON_COMPACT(?)` on MariaDB. Blanks and comments between its words are
+/// none (`opaque` is the lexer's reading of `sql`).
+fn cast_to_json(sql: &str, opaque: &[(usize, usize)], start: usize, end: usize) -> bool {
     let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let own = sql[start..end].to_ascii_uppercase();
     if (own.starts_with("CAST(") && own.ends_with(" AS JSON)")) || own.starts_with("JSON_COMPACT(") {
         return true;
     }
-    let before = sql[..start].trim_end_matches(|c: char| c == '(' || c.is_whitespace());
-    let after = sql[end..].trim_start_matches(|c: char| c == ')' || c.is_whitespace());
-    // `text` ends with the word, and `text` starts with it.
-    let ends = |text: &str, word: &str| text.len() >= word.len() && text.is_char_boundary(text.len() - word.len()) && text[text.len() - word.len()..].eq_ignore_ascii_case(word) && !text[..text.len() - word.len()].ends_with(name);
-    let starts = |text: &str, word: &str| text.len() >= word.len() && text.is_char_boundary(word.len()) && text[..word.len()].eq_ignore_ascii_case(word) && !text[word.len()..].starts_with(name);
-    (ends(before, "cast") && starts(after, "as") && starts(after[2..].trim_start(), "json")) || (ends(before, "convert") && after.starts_with(',') && starts(after[1..].trim_start(), "json"))
+    let bytes = sql.as_bytes();
+    let (mut before, mut after) = (lex::before_blank(sql, start, opaque), lex::past_blank(sql, end, opaque));
+    while before > 0 && bytes[before - 1] == b'(' {
+        before = lex::before_blank(sql, before - 1, opaque);
+    }
+    while bytes.get(after) == Some(&b')') {
+        after = lex::past_blank(sql, after + 1, opaque);
+    }
+    // The word that ends at `e`, and the one that starts at `s`.
+    let ends = |e: usize, word: &str| e >= word.len() && sql.is_char_boundary(e - word.len()) && sql[e - word.len()..e].eq_ignore_ascii_case(word) && !sql[..e - word.len()].ends_with(name);
+    let starts = |s: usize, word: &str| sql.get(s..s + word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word)) && !sql[s + word.len()..].starts_with(name);
+    let json_after = |s: usize| starts(lex::past_blank(sql, s, opaque), "json");
+    (ends(before, "cast") && starts(after, "as") && json_after(after + 2)) || (ends(before, "convert") && bytes.get(after) == Some(&b',') && json_after(after + 1))
 }
 
 /// How a query writes its result columns: its select list, the first arm's of a set operation, whose
@@ -4776,16 +4805,21 @@ mod tests {
             ("update users set doc = json_set(doc, '$.name', CAST( (:name) AS JSON )) where id = :id", &[245, 8]),
             ("select id from users where convert(:tag, json) member of (doc->'$.tags')", &[245]),
             ("select json_extract(doc, :path) as d from users", &[253]),
+            // MySQL reads a blank or a comment before a JSON function's parenthesis as none, and a
+            // parameter in parentheses of its own as the parameter.
+            ("select json_extract (:doc, '$.a') as a from users", &[245]),
+            ("select json_extract /* c */ ( /* doc */ :doc, '$.a') as a from users", &[245]),
+            ("select json_extract(((:doc)), '$.a') as a from users", &[245]),
+            ("select id from users where name member /* c */ of (:names)", &[245]),
+            ("update users set doc = json_set(doc, '$.name', cast(/* json */ :name as json)) where id = :id", &[245, 8]),
         ] {
             assert!(refused(sql, params).is_empty(), "{sql}");
         }
-        // A value argument beside a document one, a call the placeholder is only part of, a function of a schema's and one written apart from its parenthesis are no document.
+        // A value argument beside a document one, a call the placeholder is only part of and a function of a schema's are no document.
         for (sql, written) in [
             ("update users set doc = json_array_append(:base, '$.tags', :tag) where id = 1", ":tag"),
             ("select json_extract(coalesce(:doc, doc), '$.a') as a from users", ":doc"),
-            ("select json_extract((:doc), '$.a') as a from users", ":doc"),
             ("select app.json_extract(:doc, '$.a') as a from users", ":doc"),
-            ("select json_extract (:doc, '$.a') as a from users", ":doc"),
             ("select json_set(doc, '$.a', 1, '$.b', :v) as a from users", ":v"),
             ("select id from users where :names member of (doc)", ":names"),
         ] {
@@ -4794,10 +4828,12 @@ mod tests {
             assert_eq!(found.iter().map(|(start, length, _)| (*start, *length)).collect::<Vec<_>>(), [at(sql, written)], "{sql}");
         }
         // The cast is the placeholder's own, whole.
-        let cast = |sql: &str| cast_to_json(sql, sql.find('?').unwrap(), sql.find('?').unwrap() + 1);
+        let opaque = |sql: &str| lex::lex(sql, Dialect::Mysql).unwrap().opaque;
+        let cast = |sql: &str| cast_to_json(sql, &opaque(sql), sql.find('?').unwrap(), sql.find('?').unwrap() + 1);
         assert!(cast("select CAST(? AS JSON)") && cast("select cast( ( ? ) as json )") && cast("select convert(?, JSON)"));
+        assert!(cast("select cast(/* doc */ ? as json)") && cast("select cast(? /* x */ as -- y\n json)") && cast("select convert( ? , /* to */ JSON)"));
         // A cast parameter's span is the whole of what its `::json` compiled to.
-        let whole = |sql: &str, written: &str| cast_to_json(sql, sql.find(written).unwrap(), sql.find(written).unwrap() + written.len());
+        let whole = |sql: &str, written: &str| cast_to_json(sql, &opaque(sql), sql.find(written).unwrap(), sql.find(written).unwrap() + written.len());
         assert!(whole("select json_set(doc, '$.a', CAST(? AS JSON))", "CAST(? AS JSON)") && whole("select json_set(doc, '$.a', JSON_COMPACT(?))", "JSON_COMPACT(?)"));
         assert!(!whole("select json_set(doc, '$.a', CAST(? AS CHAR))", "CAST(? AS CHAR)"));
         assert!(!cast("select cast(? as char)") && !cast("select cast(x as json), ?") && !cast("select json_set(doc, '$.a', ?) as json") && !cast("select broadcast(? as json)") && !cast("select convert(? using utf8mb4)") && !cast("select cast(? as jsonb)"));

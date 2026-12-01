@@ -294,6 +294,15 @@ pub const POSTGRES_GROUPED_NEVER_NULL: &[&str] = &["array_agg"];
 /// value written as a JSON null (a NULL key is an error).
 pub const POSTGRES_GROUPED_JSON: &[&str] = &["json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
 
+/// Every operator name a Postgres rule reads, which is what a host asks the catalog about, as of
+/// the function names ([`postgres_function_names`]): the ones it trusts to answer for every pair of
+/// non-null operands, and the ones it reads as strict.
+pub fn postgres_operator_names() -> Vec<&'static str> {
+    let mut names = POSTGRES_OPERATORS.to_vec();
+    names.extend(POSTGRES_STRICT_OPERATORS.iter().filter(|o| !POSTGRES_OPERATORS.contains(o)));
+    names
+}
+
 /// Every function name a Postgres rule reads, which is what a host asks the catalog about: a
 /// name a user or an extension has also defined is shadowed, and its rule proves nothing
 /// ([`Trust::shadowed`]).
@@ -361,6 +370,10 @@ pub const POSTGRES_CASTS: &[(&str, u32)] = &[
     ("line", 628),
     ("circle", 718),
 ];
+/// The types a cast to `time` or `timetz` keeps the nullability of: every source of one but
+/// `timestamp` and `timestamptz`, whose infinities have no time of day and cast to NULL
+/// (`'infinity'::timestamp::time`, `'infinity'::timestamptz::timetz`).
+const TIME_CAST_SOURCES: &[u32] = &[oid::TEXT, oid::VARCHAR, oid::BPCHAR, oid::NAME, oid::TIME, TIMETZ, oid::INTERVAL];
 /// SQLite cast targets whose result is never NULL for a non-null argument, shown for `INTEGER`,
 /// `REAL` and `TEXT`: `CAST('abc' AS INTEGER)` is 0, not NULL.
 const SQLITE_TOTAL_CASTS: &[&str] = &["int2", "int4", "int8", "float4", "float8", "text", "varchar"];
@@ -2397,6 +2410,7 @@ impl Reader<'_> {
                 }
                 let Some(name) = builtin_name(&target.names) else { return Expr::Unknown };
                 let operand = self.read(arg);
+                let infinite = self.dialect == Dialect::Postgres && ["time", "timetz"].contains(&name.as_str()) && !finite_time(arg, self.trust);
                 // A cast to an array of a built-in type casts each element: an array stays an
                 // array (`ARRAY[]::int[]`, `'{}'::text[]`), and NULL only where it was NULL. A
                 // user's cast to the array type is listed under that type's own name, `_int4`.
@@ -2409,7 +2423,14 @@ impl Reader<'_> {
                             let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { elements_not_jsonb(operand) } else { operand };
                             // Of the built-in array type, which an array of it nests in turn.
                             let ty = POSTGRES_CASTS.iter().find(|(n, _)| *n == name).and_then(|(_, o)| crate::pgtypes::builtin_array_of(*o)).map_or(Ty::Unknown, Ty::Is);
-                            Expr::Every(vec![operand], ty)
+                            // An element that is an infinite timestamp casts to NULL: an array of a
+                            // NULL element beside the operand says its elements may be.
+                            // An `ARRAY[…]` is cast element by element, each read as one value's cast is.
+                            let operands = match if infinite { finite_elements(arg, operand, self.trust) } else { Ok(operand) } {
+                                Ok(operand) => vec![operand],
+                                Err(operand) => vec![operand, Expr::Array { non_null: true, items: vec![Expr::Unknown], converted: None }],
+                            };
+                            Expr::Every(operands, ty)
                         }
                         _ => Expr::Unknown,
                     };
@@ -2417,6 +2438,7 @@ impl Reader<'_> {
                 match self.dialect {
                     Dialect::Postgres if self.trust.cast(&name) => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                        let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
                         // A cast to a built-in type the rules do not name is no path, where a
                         // catalog says the name is a built-in's.
                         let unnamed = if self.trust.cast_targets.is_none() { Ty::Opaque } else { Ty::Unknown };
@@ -2426,6 +2448,7 @@ impl Reader<'_> {
                     // operand's type is none of that function's sources.
                     Dialect::Postgres => {
                         let operand = if POSTGRES_JSONB_NULL_CASTS.contains(&name.as_str()) && !self.trust.jsonb_casts_raise { Expr::NotJsonb(Box::new(operand)) } else { operand };
+                        let operand = if infinite { Expr::Guarded(Box::new(operand), TIME_CAST_SOURCES) } else { operand };
                         self.shadowed_call(Kind::Cast, &name, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
                     }
                     Dialect::Sqlite | Dialect::Mysql if SQLITE_TOTAL_CASTS.contains(&name.as_str()) => {
@@ -4099,6 +4122,55 @@ pub(crate) fn fixed_operand(node: &Node, trust: &Trust) -> Option<Operand> {
         }),
         NodeEnum::ParamRef(p) => Some(trust.param(p.number)),
         _ => None,
+    }
+}
+
+/// Whether the operand of a cast to `time` or `timetz` is no infinite timestamp for certain: a
+/// literal, which is read as the time itself; a parameter of a type [`TIME_CAST_SOURCES`] names; and
+/// the clock, which is never infinite (`now()::time`, `current_timestamp::time`).
+fn finite_time(node: &Node, trust: &Trust) -> bool {
+    match fixed_operand(node, trust) {
+        Some(Operand::Unknown | Operand::Opaque) => return true,
+        Some(Operand::Param(ty)) => return ty.is_some_and(|t| TIME_CAST_SOURCES.contains(&t)),
+        Some(Operand::Is(t)) => return TIME_CAST_SOURCES.contains(&t),
+        None => {}
+    }
+    finite_clock(node, trust)
+}
+
+/// The operand of a cast to an array of `time` or `timetz` with each element of an `ARRAY[…]` read
+/// as the operand of a cast of its own is, since the server casts each one to the target itself;
+/// the operand as it was where it is no such constructor.
+fn finite_elements(node: &Node, operand: Expr, trust: &Trust) -> Result<Expr, Expr> {
+    match (node.node.as_ref(), operand) {
+        // Beside a nested `ARRAY[…]` any other element is an array too, a string literal spelling one
+        // that may hold a NULL (`ARRAY[ARRAY[time '12:00'], '{NULL}']`).
+        (Some(NodeEnum::AArrayExpr(a)), operand @ Expr::Array { .. })
+            if a.elements.iter().any(|e| matches!(e.node, Some(NodeEnum::AArrayExpr(_)))) && !a.elements.iter().all(|e| matches!(e.node, Some(NodeEnum::AArrayExpr(_)))) => Err(operand),
+        (Some(NodeEnum::AArrayExpr(a)), Expr::Array { non_null, items, converted }) if a.elements.len() == items.len() => {
+            let items = a.elements.iter().zip(items).map(|(element, item)| match finite_elements(element, item, trust) {
+                Ok(nested) => nested,
+                Err(item) if finite_time(element, trust) => item,
+                Err(item) => Expr::Guarded(Box::new(item), TIME_CAST_SOURCES),
+            });
+            Ok(Expr::Array { non_null, items: items.collect(), converted })
+        }
+        (_, operand) => Err(operand),
+    }
+}
+
+/// Whether an expression is the clock, or the clock moved to a zone or truncated, none of which is
+/// infinite: `now()`, `now() AT TIME ZONE z`, `date_trunc('hour', now())`. A literal inside one is
+/// no clock, since it may spell an infinity.
+fn finite_clock(node: &Node, trust: &Trust) -> bool {
+    match node.node.as_ref() {
+        Some(NodeEnum::SqlvalueFunction(_)) => true,
+        Some(NodeEnum::FuncCall(f)) => builtin_name(&f.funcname).is_some_and(|n| match n.as_str() {
+            "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => f.args.is_empty() && trust.builtin(&n),
+            "timezone" | "date_trunc" => trust.builtin(&n) && f.args.get(1).is_some_and(|a| finite_clock(a, trust)),
+            _ => false,
+        }),
+        _ => false,
     }
 }
 
@@ -5783,6 +5855,40 @@ mod tests {
         // A trust that says nothing of the overloads proves nothing, as before.
         let bare = Trust { shadowed: trust.shadowed.clone(), ..Trust::default() };
         assert_eq!(plan("SELECT a + 1 FROM t", Dialect::Postgres, &bare).head[0], Some(Expr::Unknown));
+    }
+
+    #[test]
+    fn a_cast_of_a_timestamp_to_time_is_nullable() {
+        let non_null = |sql: &str, leaves: &[DescribedColumn]| -> Vec<bool> {
+            pg(sql).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(leaves)).non_null).collect()
+        };
+        // An infinite timestamp has no time of day, and casts to NULL.
+        let (ts, tz, interval) = (col(false, oid::TIMESTAMP), col(false, oid::TIMESTAMPTZ), col(false, oid::INTERVAL));
+        assert_eq!(non_null("SELECT a::time, CAST(b AS time), c::time, '12:00'::time, b::timetz FROM t", &[ts.clone(), tz.clone(), interval, tz]), [false, false, true, true, false]);
+        // The clock is never infinite.
+        assert_eq!(non_null("SELECT now()::time, current_timestamp::timetz, localtimestamp::time", &[]), [true, true, true]);
+        assert_eq!(non_null("SELECT (now() AT TIME ZONE 'UTC')::time, date_trunc('hour', now())::time", &[]), [true, true]);
+        // A column or a literal moved to a zone may be an infinity.
+        assert_eq!(non_null("SELECT (a AT TIME ZONE 'UTC')::time, (timestamptz 'infinity' AT TIME ZONE 'UTC')::time FROM t", &[ts.clone()]), [false, false]);
+        // A parameter the describe types as a timestamp may be an infinite one.
+        let typed = |types: Vec<u32>| Trust { param_types: types, non_null_params: true, ..Trust::default() };
+        let params = |trust: &Trust| -> Vec<bool> { plan("SELECT $1::time", Dialect::Postgres, trust).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(&[])).non_null).collect() };
+        assert_eq!(params(&typed(vec![oid::TIME])), [true]);
+        assert_eq!(params(&typed(vec![oid::TIMESTAMP])), [false]);
+        // An `ARRAY[…]` keeps the elements no infinity can be, and no others.
+        let each = |sql: &str, leaves: &[DescribedColumn]| items_nullable(pg(sql).head[0].as_ref().expect("a claim"), Some(leaves), &|t| t >= 1000 && t < 1200 && t != oid::TIMESTAMP && t != oid::TIMESTAMPTZ && t != oid::TIME && t != oid::DATE && t != oid::INTERVAL);
+        assert_ne!(each("SELECT ARRAY[time '12:00']::time[]", &[]), Some(true));
+        assert_ne!(each("SELECT ARRAY['12:00']::time[]", &[]), Some(true));
+        assert_ne!(each("SELECT ARRAY[now()]::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY[timestamp 'infinity']::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY[ARRAY[time '12:00'], '{NULL}']::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY['{NULL}', ARRAY[time '12:00']]::timetz[]", &[]), Some(true));
+        assert_ne!(each("SELECT ARRAY[ARRAY[time '12:00'], ARRAY[time '13:00']]::time[]", &[]), Some(true));
+        assert_eq!(each("SELECT ARRAY[time '12:00', a]::time[] FROM t", &[ts.clone()]), Some(true));
+        // An array of them may hold a NULL element, though it is never NULL itself.
+        let items = pg("SELECT a::time[] FROM t").head[0].clone().expect("a claim");
+        assert!(resolve(&items, Some(&[col(false, oid::TIMESTAMP)])).non_null);
+        assert_eq!(items_nullable(&items, Some(&[DescribedColumn { nullable_items: Some(false), ..ts }]), &|_| true), Some(true));
     }
 
     #[test]

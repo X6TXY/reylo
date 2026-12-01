@@ -465,6 +465,9 @@ export const tursoDriver: SqliteDriver = {
   label: "prepare(sql) as on Turso's @tursodatabase/database",
   run(c, { query, bound: { text, values, names } }) {
     if (!isTurso(c)) return undefined;
+    // Turso Cloud's HTTP client, @tursodatabase/serverless, has the same methods, but its statement's
+    // all() takes the values as one array, and spread into it binds the first alone.
+    if (typeof c.reconnect === "function" || (typeof c.execute === "function" && typeof c.finish === "function")) throw new TypeError("Reylo does not run on @tursodatabase/serverless, Turso Cloud's HTTP client. Pass a client from @libsql/client, made with the database's libsql:// URL, or a Drizzle connection over one.");
     tursoValues(names, values);
     unplaced(query, names, values, "Turso's engine");
     return runTurso(c, text, values, query.columns);
