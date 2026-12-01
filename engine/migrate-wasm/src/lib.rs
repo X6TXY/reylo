@@ -17,7 +17,8 @@
 //!   length in the low 32.
 //! - `reylo_answer(handle, ptr, len)`: `{ "sets": [{ "columns": [name], "values": [[text | null]] }] }`
 //!   for `rows`, a set per statement that returned rows, `{}` for the others, or `{ "error": message,
-//!   "code" }` with the server's code where it gave one (a SQLSTATE, a MySQL error number).
+//!   "code" }` with the server's code where it gave one (a SQLSTATE, a MySQL error number), and on
+//!   Postgres the objects the error names, `"constraint"`, `"schema"`, `"table"` and `"column"`.
 //! - `reylo_result(handle) -> u64`: `{ "code", "lines", "problems", "result" }`, or `{ "error" }`
 //!   where the run couldn't go on.
 //! - `reylo_end(handle)`, and `reylo_alloc(len)` and `reylo_free(ptr, len)` for the host's texts.
@@ -82,10 +83,15 @@ impl Future for Ask {
         let Some(answer) = self.exchange.borrow_mut().answer.take() else { return Poll::Pending };
         Poll::Ready(match serde_json::from_str::<Value>(&answer) {
             Ok(v) => match v.get("error") {
-                Some(e) => Err(Error {
-                    message: e.as_str().map(String::from).unwrap_or_else(|| e.to_string()),
-                    code: v["code"].as_str().map(String::from).or_else(|| v["code"].as_i64().map(|n| n.to_string())),
-                }),
+                Some(e) => {
+                    let text = |key: &str| v[key].as_str().map(String::from);
+                    let fields = ["constraint", "schema", "table", "column"].iter().any(|k| v[*k].is_string()).then(|| Box::new(reylo_migrate::Fields { constraint: text("constraint"), schema: text("schema"), table: text("table"), column: text("column") }));
+                    Err(Error {
+                        message: e.as_str().map(String::from).unwrap_or_else(|| e.to_string()),
+                        code: text("code").or_else(|| v["code"].as_i64().map(|n| n.to_string())),
+                        fields,
+                    })
+                }
                 None => Ok(v),
             },
             Err(e) => Err(Error::new(format!("the host's answer is not JSON: {e}"))),

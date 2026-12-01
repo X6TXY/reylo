@@ -200,38 +200,43 @@ pub(crate) fn pg_quoted(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-/// What a Postgres error says of a row that breaks a constraint, by its SQLSTATE: a `check`, a
-/// foreign key, a unique index or a NOT NULL. None for any other error.
-#[cfg(feature = "cli")]
-pub(crate) fn pg_breach(e: &tokio_postgres::Error) -> Option<Breach> {
-    use tokio_postgres::error::SqlState;
-    let d = e.as_db_error()?;
-    let kind = match d.code() {
-        c if *c == SqlState::CHECK_VIOLATION => Breaks::Check,
-        c if *c == SqlState::FOREIGN_KEY_VIOLATION => Breaks::ForeignKey,
-        c if *c == SqlState::UNIQUE_VIOLATION => Breaks::Unique,
-        c if *c == SqlState::NOT_NULL_VIOLATION => Breaks::NotNull,
-        _ => return None,
-    };
-    // A check, a foreign key and a unique index are named by their constraint; a NOT NULL may be
-    // named by its column alone. A domain's check is named by neither as it is in the table.
-    let name = match kind {
-        Breaks::NotNull => d.constraint().or(d.column())?,
-        _ => d.constraint()?,
+/// What an error says of a row that breaks a constraint, by the server's code: on Postgres a
+/// `check`, a foreign key, a unique index or a NOT NULL, named by the error's fields; on MySQL as
+/// [`mysql_breach`] reads its message. None for any other error. One reading for a client of the
+/// command line's and a host's alike, which give the same code and fields.
+pub(crate) fn breach(e: &Error, d: Dialect) -> Option<Breach> {
+    match d {
+        Dialect::Postgres => {
+            let kind = match e.code.as_deref()? {
+                "23514" => Breaks::Check,
+                "23503" => Breaks::ForeignKey,
+                "23505" => Breaks::Unique,
+                "23502" => Breaks::NotNull,
+                _ => return None,
+            };
+            let f = e.fields.as_deref()?;
+            // A check, a foreign key and a unique index are named by their constraint; a NOT NULL may be
+            // named by its column alone. A domain's check is named by neither as it is in the table.
+            let name = match kind {
+                Breaks::NotNull => f.constraint.as_ref().or(f.column.as_ref())?,
+                _ => f.constraint.as_ref()?,
+            }
+            .clone();
+            let table = match (&f.schema, &f.table) {
+                (Some(schema), Some(table)) => format!("{}.{}", pg_quoted(schema), pg_quoted(table)),
+                (None, Some(table)) => pg_quoted(table),
+                _ => return None,
+            };
+            Some(Breach { kind, name, table, column: f.column.clone(), rows: None })
+        }
+        Dialect::Mysql => mysql_breach(e.code.as_deref()?.parse().ok()?, &e.message),
+        Dialect::Sqlite => None,
     }
-    .to_string();
-    let table = match (d.schema(), d.table()) {
-        (Some(schema), Some(table)) => format!("{}.{}", pg_quoted(schema), pg_quoted(table)),
-        (None, Some(table)) => pg_quoted(table),
-        _ => return None,
-    };
-    Some(Breach { kind, name, table, column: d.column().map(String::from), rows: None })
 }
 
 /// What a MySQL error says of a row that breaks a constraint: a `check` (3819), a foreign key
 /// (1452) or a unique key (1062), its name read off the server's message. None for any other
 /// error, and where the message doesn't read as MySQL's English one does.
-#[cfg(feature = "cli")]
 pub(crate) fn mysql_breach(code: u16, message: &str) -> Option<Breach> {
     let between = |from: &str, to: &str| -> Option<String> {
         let at = message.find(from)? + from.len();
@@ -251,6 +256,20 @@ pub(crate) fn mysql_breach(code: u16, message: &str) -> Option<Breach> {
             Some(Breach { kind: Breaks::Unique, name, table, ..Breach::default() })
         }
         _ => None,
+    }
+}
+
+/// A migration's failure as the run tells it, by the error's code and fields, whichever client gave
+/// it: a statement that gave up waiting for a lock (Postgres's `lock_timeout`, MySQL's
+/// `lock_wait_timeout`) changed nothing, so the file can run again; one that found rows breaking a
+/// constraint says which.
+pub(crate) fn failed(e: Error, d: Dialect) -> Ran {
+    if e.waited_for_a_lock() {
+        return Ran::Waited(e);
+    }
+    match breach(&e, d) {
+        Some(b) => Ran::Broke(e, b),
+        None => Ran::Failed(e),
     }
 }
 
@@ -308,7 +327,8 @@ pub(crate) fn pg_error(e: tokio_postgres::Error) -> Error {
             if let Some(hint) = d.hint() {
                 message = format!("{message}. {hint}");
             }
-            Error { message, code: Some(d.code().code().to_string()) }
+            let fields = crate::Fields { constraint: d.constraint().map(String::from), schema: d.schema().map(String::from), table: d.table().map(String::from), column: d.column().map(String::from) };
+            Error { message, code: Some(d.code().code().to_string()), fields: Some(Box::new(fields)) }
         }
         None => Error::new(e.to_string()),
     }
@@ -317,7 +337,7 @@ pub(crate) fn pg_error(e: tokio_postgres::Error) -> Error {
 #[cfg(feature = "cli")]
 pub(crate) fn mysql_error(e: mysql_async::Error) -> Error {
     match e {
-        mysql_async::Error::Server(s) => Error { message: s.message, code: Some(s.code.to_string()) },
+        mysql_async::Error::Server(s) => Error { message: s.message, code: Some(s.code.to_string()), fields: None },
         other => Error::new(other.to_string()),
     }
 }
@@ -829,20 +849,11 @@ impl Db {
 
     /// Runs a script as [`Db::script`] does, telling a statement that gave up waiting for a lock
     /// (Postgres's `lock_timeout`, MySQL's `lock_wait_timeout`) from any other failure: it changed
-    /// nothing, so the file can run again. A host's session can't tell, and fails as `script` does.
+    /// nothing, so the file can run again ([`failed`]).
     pub(crate) async fn script_or_wait(&mut self, sql: &str) -> Result<(), Ran> {
         match self {
             #[cfg(feature = "cli")]
-            Db::Postgres(client, _) => client.batch_execute(sql).await.map_err(|e| {
-                let waited = e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE);
-                let breach = pg_breach(&e);
-                let e = pg_error(e);
-                match breach {
-                    _ if waited => Ran::Waited(e),
-                    Some(b) => Ran::Broke(e, b),
-                    None => Ran::Failed(e),
-                }
-            }),
+            Db::Postgres(client, _) => client.batch_execute(sql).await.map_err(|e| failed(pg_error(e), Dialect::Postgres)),
             #[cfg(feature = "cli")]
             Db::Mysql(_) => {
                 let mut locked = false;
@@ -867,18 +878,7 @@ impl Db {
                     };
                     if let Err(e) = ran {
                         self.unlock(locked).await;
-                        // ER_LOCK_WAIT_TIMEOUT: a metadata lock, or a row's, waited past its limit.
-                        let waited = matches!(&e, mysql_async::Error::Server(s) if s.code == 1205);
-                        let breach = match &e {
-                            mysql_async::Error::Server(s) => mysql_breach(s.code, &s.message),
-                            _ => None,
-                        };
-                        let e = mysql_error(e);
-                        return Err(match breach {
-                            _ if waited => Ran::Waited(e),
-                            Some(b) => Ran::Broke(e, b),
-                            None => Ran::Failed(e),
-                        });
+                        return Err(failed(mysql_error(e), Dialect::Mysql));
                     }
                     if let Err(e) = back {
                         self.unlock(locked).await;
@@ -888,12 +888,11 @@ impl Db {
                 }
                 Ok(())
             }
-            Db::Host(_) => match self.script(sql).await {
-                // A statement that gave up waiting for a lock changed nothing, and runs again after a
-                // pause, as the command line runs it: by its code, which the host gives with its error.
-                Err(e) if e.waited_for_a_lock() => Err(Ran::Waited(e)),
-                ran => ran.map_err(Ran::Failed),
-            },
+            // The host gives its error's code and fields as the command line's clients do.
+            Db::Host(_) => {
+                let d = self.dialect();
+                self.script(sql).await.map_err(|e| failed(e, d))
+            }
             #[cfg(feature = "cli")]
             _ => self.script(sql).await.map_err(Ran::Failed),
         }
@@ -906,13 +905,11 @@ impl Db {
         match self {
             Db::Postgres(client, _) => {
                 let mut out = Vec::new();
-                let messages = client.simple_query(sql).await.map_err(|e| {
-                    let breach = pg_breach(&e);
-                    let e = pg_error(e);
-                    match breach {
-                        Some(b) => Ran::Broke(e, b),
-                        None => Ran::Failed(e),
-                    }
+                // Each statement here commits alone (Aurora DSQL's), so one that waited is no file to
+                // run again: it failed.
+                let messages = client.simple_query(sql).await.map_err(|e| match failed(pg_error(e), Dialect::Postgres) {
+                    Ran::Waited(e) => Ran::Failed(e),
+                    ran => ran,
                 })?;
                 for message in messages {
                     if let tokio_postgres::SimpleQueryMessage::Row(row) = message {

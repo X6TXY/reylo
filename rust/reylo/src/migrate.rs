@@ -206,10 +206,20 @@ fn code_of(e: &sqlx::Error) -> Option<String> {
     d.code().map(|c| c.into_owned())
 }
 
-/// The database's message, with Postgres's detail after it, as the command line writes them, and
-/// its code, by which the run tells a lock waited for from another failure.
+/// The database's message, with Postgres's detail after it, as the command line writes them, its
+/// code, by which the run tells a lock waited for from another failure, and on Postgres the objects
+/// it names, by which the run tells which constraint a row broke.
 fn failed(e: sqlx::Error) -> reylo_migrate::Error {
     let code = code_of(&e);
+    #[allow(unused_mut)]
+    let mut fields = None;
+    #[cfg(feature = "postgres")]
+    if let sqlx::Error::Database(d) = &e {
+        if let Some(p) = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>() {
+            let own = |v: Option<&str>| v.map(String::from);
+            fields = Some(Box::new(reylo_migrate::Fields { constraint: own(p.constraint()), schema: own(p.schema()), table: own(p.table()), column: own(p.column()) }));
+        }
+    }
     let message = match e {
         sqlx::Error::Database(d) => {
             #[allow(unused_mut)]
@@ -222,7 +232,7 @@ fn failed(e: sqlx::Error) -> reylo_migrate::Error {
         }
         other => other.to_string(),
     };
-    reylo_migrate::Error { message, code }
+    reylo_migrate::Error { message, code, fields }
 }
 
 /// A row with each of its values as `value` reads the one at an index.

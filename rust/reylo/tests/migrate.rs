@@ -198,6 +198,16 @@ async fn scenario<DB: reylo::migrate::Database>(p: &Project, pool: impl AsyncFn(
     assert_eq!(failed.applied(), NAMES, "{failed}");
     assert!(failed.to_string().lines().next().is_some_and(|lead| lead.starts_with("reylo migrate deploy failed: 20260104000000_broken.sql: ") && lead.contains("nowhere")), "{failed}");
 
+    // A migration that fails on rows the table holds says which constraint they break, as the
+    // command line does: `ada`, the seed's, is three characters long.
+    if p.kind != Kind::Sqlite {
+        let rows = p.beside().await;
+        rows.write("20260104000000_short.sql", "alter table users add constraint name_short check (char_length(name) < 3);\n");
+        rows.lock();
+        let broke = rows.migrator().run(&pool(&rows).await).await.unwrap_err();
+        assert!(broke.problems().iter().any(|problem| problem.code == "rows-break-constraint"), "{broke}");
+    }
+
     // With no lock, a migration that sorts before one the database ran is replayed in a shadow
     // database, which the app has none of: refused, for the command line to deploy, even where
     // the build has the command line's code, as this test's does.

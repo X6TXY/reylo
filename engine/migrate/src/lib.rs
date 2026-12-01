@@ -54,11 +54,23 @@ pub use commands::{deploy_on_host, release_on_host, status_on_host, Embedded, Op
 pub struct Error {
     pub message: String,
     pub code: Option<String>,
+    /// What a Postgres error names, by its own fields, where it named any.
+    pub fields: Option<Box<Fields>>,
+}
+
+/// The objects a Postgres error names, as the server gave them: by these the run tells which
+/// constraint a row broke, on a client of its own or a host's alike.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fields {
+    pub constraint: Option<String>,
+    pub schema: Option<String>,
+    pub table: Option<String>,
+    pub column: Option<String>,
 }
 
 impl Error {
     pub fn new(message: String) -> Error {
-        Error { message, code: None }
+        Error { message, code: None, fields: None }
     }
 
     /// Whether the database gave up waiting for another session's lock: Postgres's

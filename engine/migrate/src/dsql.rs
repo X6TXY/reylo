@@ -913,8 +913,8 @@ mod tests {
 
     #[test]
     fn a_conflict_is_one_a_retry_may_get_past() {
-        assert!(conflicted(&Error { message: "change conflicts with another transaction (OC000)".into(), code: Some("40001".into()) }));
-        assert!(conflicted(&Error { message: "schema has been updated by another transaction (OC001)".into(), code: Some("40001".into()) }));
-        assert!(!conflicted(&Error { message: "relation \"t\" does not exist".into(), code: Some("42P01".into()) }));
+        assert!(conflicted(&Error { message: "change conflicts with another transaction (OC000)".into(), code: Some("40001".into()), fields: None }));
+        assert!(conflicted(&Error { message: "schema has been updated by another transaction (OC001)".into(), code: Some("40001".into()), fields: None }));
+        assert!(!conflicted(&Error { message: "relation \"t\" does not exist".into(), code: Some("42P01".into()), fields: None }));
     }
 }
