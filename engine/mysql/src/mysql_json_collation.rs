@@ -68,7 +68,7 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
     if columns.is_empty() {
         return out;
     }
-    let matches = |qualifier: Option<&str>, name: &str| columns.iter().filter(move |c| c.needs == Needs::Collation && c.name.eq_ignore_ascii_case(name) && qualifier.is_none_or(|q| c.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(q)))).collect::<Vec<_>>();
+    let matches = |qualifier: Option<&str>, name: &str| columns.iter().filter(move |c| c.needs == Needs::Collation && same(&c.name, name) && qualifier.is_none_or(|q| c.alias.as_deref().is_some_and(|a| same(a, q)))).collect::<Vec<_>>();
     for id in 0..tree.nodes.len() as NodeId {
         let node = tree.node(id);
         if written(node.start as usize) {
@@ -78,10 +78,11 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
         match kind(tree, id) {
             "SimpleIdent" => {
                 let parts: Vec<String> = tree.children(id).iter().filter(|&&c| kind(tree, c) == "Identifier").map(|&c| unquote(tree.slice(c))).collect();
+                // `name`, `alias.name` or `schema.alias.name`.
                 let (qualifier, name) = match parts.as_slice() {
                     [name] => (None, name),
-                    [qualifier, name] => (Some(qualifier.as_str()), name),
-                    _ => continue,
+                    [.., qualifier, name] => (Some(qualifier.as_str()), name),
+                    [] => continue,
                 };
                 if let Some(c) = matches(qualifier, name).first() {
                     if !passes_through(tree, &parents, id) {
@@ -111,11 +112,11 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
                 // `t.*` reads the table its qualifier names; a bare `*` the tables of its own SELECT.
                 let select = std::iter::successors(Some(id), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "SelectStmt");
                 let reads = |c: &&Column| match qualifier.as_deref() {
-                    Some(q) => c.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(q)),
+                    Some(q) => c.alias.as_deref().is_some_and(|a| same(a, q)),
                     None => c.select == select,
                 };
                 if let Some(c) = columns.iter().filter(|c| c.needs == Needs::Collation).find(reads) {
-                    if !projected(tree, &parents, id, None) {
+                    if !projected(tree, &parents, id) {
                         out.push(refuse(&c.name));
                     }
                 }
@@ -145,10 +146,18 @@ fn under(tree: &Tree, parents: &[Option<NodeId>], id: NodeId, wanted: &str) -> b
     std::iter::successors(Some(id), |&n| parents[n as usize]).any(|n| kind(tree, n) == wanted)
 }
 
-/// A name as MySQL reads it: in backquotes, or in double quotes under ANSI_QUOTES, its quote doubled
-/// inside.
+/// Whether two names are one to MySQL, which compares names in utf8mb3's case-insensitive collation.
+/// Folding every letter's case, beyond ASCII, makes names one where MySQL may: `Ä` names `ä`, and
+/// the Kelvin sign names `k`.
+fn same(a: &str, b: &str) -> bool {
+    let fold = |s: &str| s.chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect::<String>();
+    fold(a) == fold(b)
+}
+
+/// A name or a character set's name as MySQL reads it: in backquotes, in double quotes under
+/// ANSI_QUOTES, or in single quotes, its quote doubled inside.
 fn unquote(text: &str) -> String {
-    for q in ['`', '"'] {
+    for q in ['`', '"', '\''] {
         if let Some(inner) = text.strip_prefix(q).and_then(|t| t.strip_suffix(q)).filter(|_| text.len() > 1) {
             return inner.replace(&format!("{q}{q}"), &q.to_string());
         }
@@ -195,13 +204,15 @@ fn json_columns(tree: &Tree, id: NodeId, select: Option<NodeId>, alias: &Option<
     }
 }
 
-/// What a column's type leaves to the connection. Only a binary string, a number, a date or a time, JSON
-/// and a spatial type have no collation; any other type does, so a type this does not know counts as
-/// one that has.
+/// What a column's type leaves to the connection. Only a binary string, a number, a date or a time,
+/// JSON, a spatial type, a national character type (utf8mb3, with one default collation) and a type
+/// that names a character set other than utf8mb4 have no collation of the connection's; any other
+/// type has, so a type this does not know counts as one that has. `BINARY` after a type names no
+/// collation in a JSON_TABLE column: MySQL keeps the connection's.
 fn needs(tree: &Tree, routine: NodeId) -> Option<Needs> {
     let kids = tree.children(routine);
     // `type COLLATE name`: the collation is named.
-    if kids.iter().any(|&k| kind(tree, k) == "\"COLLATE\"") || kids.len() > 1 {
+    if kids.len() > 1 || kids.iter().any(|&k| kind(tree, k) == "\"COLLATE\"") {
         return None;
     }
     let field = *kids.first()?;
@@ -209,24 +220,16 @@ fn needs(tree: &Tree, routine: NodeId) -> Option<Needs> {
     if kind(tree, ty) != "StringType" {
         return None;
     }
-    let string = tree.children(ty);
-    let first = string.first().map(|&s| kind(tree, s)).unwrap_or_default();
-    if matches!(first, "\"BINARY\"" | "\"VARBINARY\"" | "BlobType" | "\"JSON\"") {
+    let first = tree.children(ty).first().map(|&s| kind(tree, s)).unwrap_or_default();
+    if matches!(first, "\"BINARY\"" | "\"VARBINARY\"" | "BlobType" | "\"JSON\"" | "NChar" | "NVarchar") {
         return None;
     }
-    // `BINARY` after the type is its character set's binary collation; a named character set other
-    // than utf8mb4 has one default collation, where utf8mb4's is the session's.
-    let mut leaves = Vec::new();
-    for &s in string.iter().skip(1) {
-        collect_leaves(tree, s, &mut leaves);
-    }
-    if leaves.iter().any(|&l| kind(tree, l) == "\"BINARY\"" || kind(tree, l) == "\"COLLATE\"") {
-        return None;
-    }
-    let charset = leaves.iter().position(|&l| matches!(kind(tree, l), "\"CHARSET\"" | "\"SET\"" | "\"CHARACTER\"")).and_then(|at| leaves[at..].iter().find(|&&l| !matches!(kind(tree, l), "\"CHARSET\"" | "\"SET\"" | "\"CHARACTER\"")));
-    if let Some(&name) = charset {
-        if !unquote(tree.slice(name)).eq_ignore_ascii_case("utf8mb4") {
-            return None;
+    for n in descendants(tree, ty) {
+        match kind(tree, n) {
+            "CharsetName" if !unquote(tree.slice(n).trim()).eq_ignore_ascii_case("utf8mb4") => return None,
+            // ASCII, UNICODE and BYTE name latin1, ucs2 and binary.
+            "\"ASCII\"" | "\"UNICODE\"" | "\"BYTE\"" => return None,
+            _ => {}
         }
     }
     Some(if matches!(first, "\"ENUM\"" | "\"SET\"") { Needs::Labels } else { Needs::Collation })
@@ -256,9 +259,17 @@ fn passes_through(tree: &Tree, parents: &[Option<NodeId>], id: NodeId) -> bool {
             "SimpleExpr" if kids.len() == 2 && kind(tree, kids[0]) == "\"BINARY\"" && kids[1] == cur => return true,
             // `x COLLATE name`: the value's collation is the one named.
             "SimpleExpr" if kids.get(1).is_some_and(|&k| kind(tree, k) == "\"COLLATE\"") && kids[0] == cur => return true,
-            "Field" => return projected(tree, parents, p, Some(cur)),
+            "Field" => return projected(tree, parents, p),
             "ExprOrDefault" => return parents[p as usize].is_some_and(|a| kind(tree, a) == "Assignment"),
-            "SumExpr" => return kids.first().is_some_and(|&k| matches!(kind(tree, k), "\"JSON_ARRAYAGG\"" | "\"JSON_OBJECTAGG\"")),
+            "SumExpr" => {
+                let mut leaves = Vec::new();
+                for &k in kids.iter().filter(|&&k| k != cur) {
+                    collect_leaves(tree, k, &mut leaves);
+                }
+                let distinct = leaves.iter().any(|&l| matches!(kind(tree, l), "\"DISTINCT\"" | "\"DISTINCTROW\""));
+                // A JSON aggregate's strings compare as JSON's own; a COUNT counts the values there are.
+                return kids.first().is_some_and(|&k| matches!(kind(tree, k), "\"JSON_ARRAYAGG\"" | "\"JSON_OBJECTAGG\"" | "\"COUNT\"")) && !distinct;
+            }
             "ExpressionList" | "ExpressionListOpt" => {
                 let mut list = p;
                 while let Some(up) = parents[list as usize].filter(|&u| matches!(kind(tree, u), "ExpressionList" | "ExpressionListOpt")) {
@@ -274,9 +285,9 @@ fn passes_through(tree: &Tree, parents: &[Option<NodeId>], id: NodeId) -> bool {
 
 /// Whether a select-list field passes its value through as a column of the statement's own rows: a
 /// field of the statement's SELECT, or of the SELECT an INSERT or a REPLACE writes, that no DISTINCT,
-/// GROUP BY, HAVING, window, QUALIFY or set operation compares, and that no ORDER BY sorts by its
-/// position or its name. `expr` is the field's expression, where it is one (not a `*`).
-fn projected(tree: &Tree, parents: &[Option<NodeId>], field: NodeId, expr: Option<NodeId>) -> bool {
+/// GROUP BY, HAVING, window, QUALIFY or set operation compares, and whose ORDER BY, if any, sorts only
+/// by qualified columns.
+fn projected(tree: &Tree, parents: &[Option<NodeId>], field: NodeId) -> bool {
     let Some(select) = std::iter::successors(Some(field), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "SelectStmt") else { return false };
     // The SELECT is the statement's, past a WITH clause, or the rows an INSERT or a REPLACE writes.
     let mut up = select;
@@ -301,29 +312,20 @@ fn projected(tree: &Tree, parents: &[Option<NodeId>], field: NodeId, expr: Optio
             _ => stack.extend(tree.children(n).iter().copied()),
         }
     }
-    // The name the field's column goes by: its alias, else the name it reads.
-    let output = expr.map(|e| {
-        let mut leaves = Vec::new();
-        collect_leaves(tree, tree.children(field).get(1).copied().unwrap_or(e), &mut leaves);
-        if leaves.is_empty() {
-            collect_leaves(tree, e, &mut leaves);
-        }
-        leaves.last().map(|&l| unquote(tree.slice(l))).unwrap_or_default()
-    });
     for part in parts {
         let mut leaves = Vec::new();
         collect_leaves(tree, part, &mut leaves);
         match kind(tree, part) {
             "SelectStmtOpts" if leaves.iter().any(|&l| matches!(kind(tree, l), "\"DISTINCT\"" | "\"DISTINCTROW\"")) => return false,
             "SelectStmtGroup" | "HavingClause" | "WindowClauseOptional" | "QualifyClause" if !leaves.is_empty() => return false,
-            // An ORDER BY item that is a position, or a bare name the field's column may go by.
+            // Beside a column passed through, an ORDER BY may sort only by a qualified column, which no
+            // name of a select field and no position can be.
             "OrderByOptional" => {
                 for item in descendants(tree, part).filter(|&n| kind(tree, n) == "ByItem") {
                     let Some(&expr) = tree.children(item).first() else { continue };
                     let inner = collapse(tree, expr);
-                    let position = tree.node(inner).leaf && tree.slice(inner).bytes().all(|b| b.is_ascii_digit());
-                    let named = kind(tree, inner) == "SimpleIdent" && tree.children(inner).len() == 1 && output.as_deref().is_none_or(|out| unquote(tree.slice(inner)).eq_ignore_ascii_case(out));
-                    if position || named {
+                    let qualified = kind(tree, inner) == "SimpleIdent" && tree.children(inner).iter().filter(|&&c| kind(tree, c) == "Identifier").count() >= 2;
+                    if !qualified {
                         return false;
                     }
                 }
@@ -373,7 +375,10 @@ mod tests {
     fn a_value_passed_through_as_it_is_needs_no_collation() {
         for sql in [
             "select j.v, v, j.n from # j",
-            "select j.v as name from # j order by j.n",
+            "select j.v as name from # j order by j.n desc, attack.j.n",
+            "select count(j.v) from # j",
+            "select j.n from # j where binary j.v = binary 'a'",
+            "select j.n from json_table(?, '$' columns (v varchar(9) character set 'latin1' path '$', w nvarchar(9) path '$.w', x national varchar(9) path '$.x')) j where j.v = 'a' and j.w = 'a' and j.x = 'a'",
             "select * from # j",
             "select j.* from # j limit 3",
             "insert into t (a, b) select j.v, j.n from # j",
@@ -384,7 +389,6 @@ mod tests {
             "select json_object('v', j.v), json_array(j.v, 1), json_arrayagg(j.v), json_objectagg(j.v, j.n) from # j",
             "select j.n from # j where j.v is not null and j.v is null",
             "select j.n from # j where j.v collate utf8mb4_bin = 'a'",
-            "select j.n from # j where binary j.v = binary 'a'",
             "with x as (select * from u) select x.id, j.n from x, # j",
             "select j.n from # j where j.k = 'a' and j.l = 'a' group by j.k order by j.l",
             "select distinct j.n from # j",
@@ -406,6 +410,14 @@ mod tests {
             "select distinct j.v from # j",
             "select distinct * from # j",
             "select r.n from (select * from # j) r",
+            "select j.n from # j where j.`V` = 'a'",
+            "select j.n from # j where db.j.v = 'a'",
+            "select j.v as x from # j order by (x)",
+            "select j.v as 'x' from # j order by x",
+            "select j.v from # j order by +1",
+            "select j.v from # j order by (1)",
+            "select j.v, j.n from # j order by 2",
+            "select count(distinct j.v) from # j",
             "select j.v from # j group by j.v",
             "select j.v as x from # j order by x",
             "select j.v from # j order by 1",
@@ -427,6 +439,23 @@ mod tests {
         ] {
             assert!(!refused(sql).is_empty(), "{sql}");
             assert!(refused(sql).iter().all(|c| c == "v"), "{sql}: {:?}", refused(sql));
+        }
+    }
+
+    #[test]
+    fn a_name_matches_as_mysql_folds_its_case_beyond_ascii() {
+        let tree = syntax::mysql::parse_tree("select j.n from json_table(?, '$' columns (`ä` varchar(9) path '$', k varchar(9) path '$.k', n int path '$.n')) j where j.`Ä` = 'a' or j.`\u{212A}` = 'a'");
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(refusals(&tree, &|_| false).iter().map(|r| r.column.as_str()).collect::<Vec<_>>(), ["ä", "k"]);
+    }
+
+    #[test]
+    fn a_type_that_names_no_collation_of_its_own_needs_one_however_it_is_spelled() {
+        for column in ["v long character varying", "v varchar(9) binary", "v char(9) binary", "v text binary", "v varchar(9) character set 'utf8mb4'", "v varchar(9) charset utf8mb4"] {
+            let sql = format!("select j.n from json_table(?, '$' columns ({column} path '$', n int path '$.n')) j where j.v = 'a'");
+            let tree = syntax::mysql::parse_tree(&sql);
+            assert!(tree.errors.is_empty(), "{sql}: {:?}", tree.errors);
+            assert_eq!(refusals(&tree, &|_| false).len(), 1, "{column}");
         }
     }
 

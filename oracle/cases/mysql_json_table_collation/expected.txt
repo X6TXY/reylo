@@ -1,14 +1,17 @@
-connection_collation.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> { id: int }
+connection_collation.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> {  } !! reylo10: The json_table column `legacy` names no collation, so the connection's collation would decide the result here: write `collate utf8mb4_0900_ai_ci`, the database's, after its type
+distinct_names.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> {  } !! reylo10: The json_table column `name` names no collation, so the connection's collation would decide the result here: write `collate utf8mb4_0900_ai_ci`, the database's, after its type
+insert_names.sql: none (notes: json {"type":"array","items":{"type":"object"}}) -> {  }
 join_like.sql: many (filters: json {"type":"object","properties":{"q":{"type":"string"}},"required":["q"],"additionalProperties":true}) -> { id: int }
 key_and_list.sql: at_most_one (id: int32, names: json {"type":"array","items":{"type":"string"}}) -> { id: int, name: varchar(≤40) }
-names_in.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> {  } !! reylo6: Illegal mix of collations (utf8mb4_0900_ai_ci,IMPLICIT) and (utf8mb4_unicode_ci,IMPLICIT) for operation '=' (ER_CANT_AGGREGATE_2COLLATIONS). A json_table column of a character type takes the connection's collation where it names none: write the collation of what it is compared with after its type, as `name VARCHAR(40) COLLATE utf8mb4_0900_ai_ci PATH '$'` for the database's, or pass the rows as a ::rows(…) parameter
+names_in.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> {  } !! reylo10: The json_table column `name` names no collation, so the connection's collation would decide the result here: write `collate utf8mb4_0900_ai_ci`, the database's, after its type
 names_in_collated.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> { id: int, name: varchar(≤40) }
 nested_tags.sql: many (doc: json {"type":"object"}) -> { id: int }
 number_column.sql: many (ids: json {"type":"array","items":{"type":"integer"}}) -> { name: varchar(≤40) }
-other_collation.sql: many (codes: json {"type":"array","items":{"type":"string"}}) -> { id: int }
-own_charset.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> { id: int }
+other_collation.sql: many (codes: json {"type":"array","items":{"type":"string"}}) -> {  } !! reylo10: The json_table column `code` names no collation, so the connection's collation would decide the result here: write `collate utf8mb4_0900_ai_ci`, the database's, after its type
+own_charset.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> {  } !! reylo10: The json_table column `name` names no collation, so the connection's collation would decide the result here: write `collate utf8mb4_0900_ai_ci`, the database's, after its type
 row_upsert.sql: none (n: { id: int, body: text }) -> {  }
 rows_own_charset.sql: many (names: ({ name: varchar })[]) -> { name: varchar? }
 rows_parameter.sql: many (names: ({ name: varchar })[]) -> { id: int }
 shape.sql: many (d: json {"type":"array","items":{"type":"string"}}) -> { o: json { n: text? } }
-union_names.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> {  } !! reylo6: Illegal mix of collations for operation 'UNION'. A json_table column of a character type takes the connection's collation where it names none: write the collation of what it is compared with after its type, as `name VARCHAR(40) COLLATE utf8mb4_0900_ai_ci PATH '$'` for the database's, or pass the rows as a ::rows(…) parameter
+status_labels.sql: many (statuses: json {"type":"array","items":{"type":"string"}}) -> {  } !! reylo10: The json_table column `status` names no collation, so the connection's collation would decide which of its labels a value matches: write `collate utf8mb4_0900_ai_ci`, the database's, after its type
+union_names.sql: many (names: json {"type":"array","items":{"type":"string"}}) -> {  } !! reylo10: The json_table column `name` names no collation, so the connection's collation would decide the result here: write `collate utf8mb4_0900_ai_ci`, the database's, after its type
