@@ -293,7 +293,7 @@ fn passes_through(tree: &Tree, parents: &[Option<NodeId>], id: NodeId) -> bool {
 /// by qualified columns.
 fn projected(tree: &Tree, parents: &[Option<NodeId>], field: NodeId) -> bool {
     // The name the field's column goes by, which a bare ORDER BY name may mean: its alias, else the
-    // name it reads; a `*` goes by every name.
+    // name it reads. A `*`, or a name this can't read as MySQL does, goes by every name.
     let output = {
         let kids = tree.children(field);
         let mut leaves = Vec::new();
@@ -305,7 +305,9 @@ fn projected(tree: &Tree, parents: &[Option<NodeId>], field: NodeId) -> bool {
                 collect_leaves(tree, collapse(tree, expr), &mut leaves);
             }
         }
-        leaves.last().map(|&l| unquote(tree.slice(l)))
+        // MySQL reads a quoted alias's escapes and drops its leading space, so only a plain name is
+        // one whose every spelling this can tell apart.
+        leaves.last().map(|&l| tree.slice(l)).filter(|text| !text.starts_with(['\'', '"'])).map(unquote).filter(|name| !name.is_empty() && name.chars().all(|c| !c.is_whitespace() && !c.is_control() && c != '\\'))
     };
     let Some(select) = std::iter::successors(Some(field), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "SelectStmt") else { return false };
     // The SELECT is the statement's, past a WITH clause, or the rows an INSERT or a REPLACE writes.
@@ -441,6 +443,9 @@ mod tests {
             "select j.v as x from # j order by (x)",
             "select j.v as 'x' from # j order by x",
             "select j.v as `Ä` from # j order by ä",
+            "select j.v as ' x' from # j order by x",
+            "select j.v as `\\x` from # j order by x",
+            "select j.v as \"x\" from # j order by y",
             "select * from # j order by n",
             "select j.v from # j order by +1",
             "select j.v from # j order by (1)",
