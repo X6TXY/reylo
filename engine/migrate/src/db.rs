@@ -252,13 +252,14 @@ pub(crate) fn mysql_breach(code: u16, message: &str) -> Option<Breach> {
         1062 => {
             // `Duplicate entry '<value>' for key '<key>'`, where the value and the key may hold any
             // text, these words and quotes included, and Vitess (PlanetScale's MySQL) adds ` (errno
-            // 1062) (sqlstate 23000) (CallerID: …): Sql: "…"` after the key. The key runs to the quote
-            // that ends the server's message: the last, or a full stop's, or the one before that.
+            // 1062) (sqlstate 23000) (CallerID: …): Sql: "…"` after the key, the statement's text in
+            // it. The key runs to the quote that ends the server's message: the last, a full stop's,
+            // or the one before the first trailer after it, ahead of any the statement holds.
             let key = message.rmatch_indices(" for key '").find_map(|(at, from)| {
                 let key = &message[at + from.len()..];
                 let key = match key.strip_suffix("'.").or_else(|| key.strip_suffix('\'')) {
                     Some(own) => own,
-                    None => &key[..key.rfind("' (errno 1062) (sqlstate ")?],
+                    None => &key[..key.find("' (errno 1062) (sqlstate ")?],
                 };
                 Some(key.to_string())
             })?;

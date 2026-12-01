@@ -13142,6 +13142,9 @@ mod tests {
         assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "o'brien"));
         let b = crate::db::mysql_breach(1062, "Duplicate entry 'x' for key 'users.o'brien' (errno 1062) (sqlstate 23000) (CallerID: planetscale-admin): Sql: \"…\", BindVars: {}").unwrap();
         assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "o'brien"));
+        // A statement Vitess echoes that holds the trailer's words itself.
+        let b = crate::db::mysql_breach(1062, "Duplicate entry 'x' for key 'users.email' (errno 1062) (sqlstate 23000) (CallerID: planetscale-admin): Sql: \"alter table users add unique key email (email) comment 'Replaces ''email_old'' (errno 1062) (sqlstate 23000)'\", BindVars: {}").unwrap();
+        assert_eq!((b.table.as_str(), b.name.as_str()), ("users", "email"));
         for value in ["log' (errno 1062) (sqlstate 23000)", "a' for key 'b"] {
             let own = format!("Duplicate entry '{value}' for key 'users.email'");
             for message in [own.clone(), format!("{own} (errno 1062) (sqlstate 23000) (CallerID: planetscale-admin): Sql: \"alter table users add unique key email (email)\", BindVars: {{}}")] {
