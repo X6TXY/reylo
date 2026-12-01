@@ -1,0 +1,3 @@
+own_schema.sql: many () -> { kind: public.mood('sad' | 'ok'), note: varchar(≤10, ¬NUL)? }
+plain.sql: many () -> { kind: public.mood('sad' | 'ok'), note: varchar(≤10, ¬NUL)? }
+three_part_column.sql: many () -> { kind: public.mood('sad' | 'ok'), note: varchar(≤10, ¬NUL)? }

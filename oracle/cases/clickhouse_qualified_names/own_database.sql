@@ -1,0 +1,1 @@
+SELECT kind, note FROM reylo_oracle_clickhouse_qualified_names.items

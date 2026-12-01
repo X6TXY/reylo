@@ -9,6 +9,48 @@
 //! A server that folds names folds letters past ASCII too, comparing with `utf8mb3_tolower_ci`, so
 //! `Ä` and `ä` are one name there ([`may_match`]).
 
+/// A table as a FROM or a column reference names it: its schema where the name gives one (`app.users`), and its own name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TableName<'a> {
+    pub(crate) schema: Option<&'a str>,
+    pub(crate) table: &'a str,
+}
+
+impl<'a> TableName<'a> {
+    /// The table a FROM item's name names: `t` or `schema.t`, and `None` for any other form.
+    pub(crate) fn of(name: &'a syntax::mysql::ast::ObjectName) -> Option<TableName<'a>> {
+        use syntax::mysql::ast::ObjectNamePart::Identifier;
+        match name.0.as_slice() {
+            [Identifier(t)] => Some(TableName { schema: None, table: &t.value }),
+            [Identifier(s), Identifier(t)] => Some(TableName { schema: Some(&s.value), table: &t.value }),
+            _ => None,
+        }
+    }
+
+    /// Whether a qualifier that names this schema (`app.users.role`) reaches a FROM item that names the table so (`schema`): the same schema spelled alike, or one named without it, which a server that took the reference reads as the current schema's.
+    pub(crate) fn schema_reaches(&self, schema: Option<&str>) -> bool {
+        match (self.schema, schema) {
+            (None, _) | (Some(_), None) => true,
+            (Some(a), Some(b)) => a == b,
+        }
+    }
+}
+
+/// A column reference, as the table that qualifies it, with that table's schema where it gives one, and the column's name: `role`, `u.role`, `app.users.role`. `None` for anything else.
+pub(crate) fn column_reference(e: &syntax::mysql::ast::Expr) -> Option<(Option<TableName<'_>>, &str)> {
+    use syntax::mysql::ast::Expr;
+    match e {
+        Expr::Identifier(column) => Some((None, &column.value)),
+        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [t, c] => Some((Some(TableName { schema: None, table: &t.value }), &c.value)),
+            [s, t, c] => Some((Some(TableName { schema: Some(&s.value), table: &t.value }), &c.value)),
+            _ => None,
+        },
+        Expr::Nested(inner) => column_reference(inner),
+        _ => None,
+    }
+}
+
 /// Whether two names may be one on some server: equal without regard to ASCII case, or, where
 /// either holds a letter past ASCII, as many characters long with each pair of characters one
 /// that a server's folding may make equal: two past ASCII, or one past ASCII whose own lower or

@@ -1,0 +1,1 @@
+SELECT reylo_oracle_clickhouse_qualified_names.items.kind, reylo_oracle_clickhouse_qualified_names.items.note FROM reylo_oracle_clickhouse_qualified_names.items

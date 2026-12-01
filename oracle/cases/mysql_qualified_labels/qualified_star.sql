@@ -1,0 +1,1 @@
+select reylo_oracle_mysql_qualified_labels.items.* from reylo_oracle_mysql_qualified_labels.items

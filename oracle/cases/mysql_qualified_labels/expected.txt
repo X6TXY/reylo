@@ -1,0 +1,12 @@
+other_schema.sql: many () -> { kind: enum('p' | 'q'), tags: set{text('m' | 'n')}? }
+other_schema_join.sql: many () -> { kind: enum('p' | 'q'), own: enum('a' | 'b') }
+other_schema_three_part.sql: many () -> { kind: enum('p' | 'q') }
+other_schema_union.sql: many () -> { kind: enum('p' | 'q' | 'a' | 'b') }
+own_schema.sql: many () -> { kind: enum('a' | 'b'), tags: set{text('x' | 'y')}? }
+own_schema_alias.sql: many () -> { kind: enum('a' | 'b'), tags: set{text('x' | 'y')}? }
+own_schema_backquoted.sql: many () -> { kind: enum('a' | 'b'), tags: set{text('x' | 'y')}? }
+own_schema_derived.sql: many () -> { kind: enum('a' | 'b') }
+plain.sql: many () -> { kind: enum('a' | 'b'), tags: set{text('x' | 'y')}? }
+qualified_star.sql: many () -> { id: int, kind: enum('a' | 'b'), tags: set{text('x' | 'y')}?, note: varchar(≤10)? }
+three_part_column.sql: many () -> { kind: enum('a' | 'b'), tags: set{text('x' | 'y')}? }
+three_part_column_and_table.sql: many () -> { kind: enum('a' | 'b'), tags: set{text('x' | 'y')}? }

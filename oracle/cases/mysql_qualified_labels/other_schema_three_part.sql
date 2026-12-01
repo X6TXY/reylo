@@ -1,0 +1,1 @@
+select reylo_oracle_labels_app.items.kind from reylo_oracle_labels_app.items

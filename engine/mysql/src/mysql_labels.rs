@@ -20,9 +20,9 @@
 
 use crate::api::{MysqlColumn, MysqlDescribe, Scope};
 use crate::host::{as_str, Host, Lazy};
-use crate::mysql_names::Reads;
+use crate::mysql_names::{column_reference, Reads, TableName};
 use crate::types::Type;
-use syntax::mysql::ast::{Cte, Expr, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableFactor, TableWithJoins, With};
+use syntax::mysql::ast::{Cte, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableFactor, TableWithJoins, With};
 
 /// How many derived tables, WITH queries and UNION sides deep a column is followed.
 const MAX_DEPTH: usize = 8;
@@ -177,40 +177,26 @@ fn union_sides<'a>(b: &'a SetExpr, out: &mut Vec<&'a SetExpr>) {
     }
 }
 
-/// A column reference, as the qualifier it names its FROM item by and the column's name: `None`
-/// for anything else.
-fn reference(e: &Expr) -> Option<(Option<&str>, &str)> {
-    match e {
-        Expr::Identifier(column) => Some((None, &column.value)),
-        Expr::CompoundIdentifier(parts) if parts.len() == 2 => Some((Some(&parts[0].value), &parts[1].value)),
-        Expr::Nested(inner) => reference(inner),
-        _ => None,
-    }
-}
-
 /// The column an item of a select list references, if it is one.
-fn reference_of(item: &SelectItem) -> Option<(Option<&str>, &str)> {
+fn reference_of(item: &SelectItem) -> Option<(Option<TableName<'_>>, &str)> {
     match item {
-        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => reference(e),
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => column_reference(e),
         _ => None,
     }
 }
 
-/// The FROM item a select list of one qualified wildcard names.
-fn lone_qualifier(select: &Select) -> Option<String> {
+/// The FROM item a select list of one qualified wildcard names (`d.*`, `app.users.*`).
+fn lone_qualifier(select: &Select) -> Option<TableName<'_>> {
     match select.projection.as_slice() {
-        [SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _)] => match name.0.as_slice() {
-            [ObjectNamePart::Identifier(qualifier)] => Some(qualifier.value.clone()),
-            _ => None,
-        },
+        [SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _)] => TableName::of(name),
         _ => None,
     }
 }
 
 /// A FROM item of a query block, as the column references name it.
 enum Item {
-    /// A base table or a view of the current schema, by its name.
-    Table(String),
+    /// A base table or a view: its schema where the FROM names one, its name, and whether an alias names it, which a reference that names the schema can't.
+    Table { schema: Option<String>, table: String, aliased: bool },
     /// A derived table's or a WITH query's query, standing alone with the WITH queries in its
     /// scope, and its column list where it has one.
     Query(Query, Vec<String>),
@@ -223,13 +209,19 @@ fn items(q: &Query, select: &Select) -> Vec<(String, Item)> {
     fn factor(q: &Query, t: &TableFactor, out: &mut Vec<(String, Item)>) {
         match t {
             TableFactor::Table { name, alias, args: None, .. } => {
-                let parts: Vec<&str> = name.0.iter().filter_map(|p| if let ObjectNamePart::Identifier(i) = p { Some(i.value.as_str()) } else { None }).collect();
-                let [table] = parts.as_slice() else {
-                    let qualifier = alias.as_ref().map(|a| a.name.value.clone()).or_else(|| parts.last().map(|p| p.to_string())).unwrap_or_default();
-                    out.push((qualifier, Item::Unknown));
+                let aliased = alias.is_some();
+                let Some(named) = TableName::of(name) else {
+                    let last = name.0.last().and_then(|p| if let ObjectNamePart::Identifier(i) = p { Some(i.value.clone()) } else { None });
+                    out.push((alias.as_ref().map(|a| a.name.value.clone()).or(last).unwrap_or_default(), Item::Unknown));
                     return;
                 };
+                let table = named.table;
                 let qualifier = alias.as_ref().map_or_else(|| table.to_string(), |a| a.name.value.clone());
+                // A name with its schema is that schema's table, never a WITH query.
+                if let Some(schema) = named.schema {
+                    out.push((qualifier, Item::Table { schema: Some(schema.to_string()), table: table.to_string(), aliased }));
+                    return;
+                }
                 // A WITH query of that name in scope, the innermost first, is what the name reads.
                 let ctes: &[Cte] = q.with.as_ref().map_or(&[], |w| &w.cte_tables);
                 // The server may fold a letter outside ASCII to another name's.
@@ -248,7 +240,7 @@ fn items(q: &Query, select: &Select) -> Vec<(String, Item)> {
                             None => out.push((qualifier, Item::Unknown)),
                         }
                     }
-                    Reads::Table => out.push((qualifier, Item::Table(table.to_string()))),
+                    Reads::Table => out.push((qualifier, Item::Table { schema: None, table: table.to_string(), aliased })),
                 }
             }
             TableFactor::Derived { lateral: false, subquery, alias: Some(alias), .. } => match crate::mysql_derived::standalone(subquery, q.with.as_ref()) {
@@ -293,9 +285,9 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
     // The column's qualifier and name: the item at its position, or behind a wildcard, which
     // spreads no expression, the name the server gives as its origin, in the one FROM item a lone
     // `d.*` names, else in any.
-    let (qualifier, name): (Option<String>, String) = if !wildcards {
+    let (qualifier, name): (Option<TableName<'_>>, String) = if !wildcards {
         let Some((qualifier, name)) = select.projection.get(position).and_then(reference_of) else { return Some(None) };
-        (qualifier.map(str::to_string), name.to_string())
+        (qualifier, name.to_string())
     } else {
         if !select.projection.iter().all(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)) || reference_of(i).is_some()) {
             return Some(None);
@@ -305,7 +297,12 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
     };
     let items = items(q, select);
     let candidates: Vec<&(String, Item)> = match &qualifier {
-        Some(qualifier) => match crate::mysql_names::item(items.iter().map(|(n, _)| n.as_str()), qualifier) {
+        Some(qualifier) => match crate::mysql_names::item(items.iter().map(|(n, _)| n.as_str()), qualifier.table) {
+            // A reference that names the schema reaches only a table named so, under no alias.
+            Some(i) if qualifier.schema.is_some() => match &items[i].1 {
+                Item::Table { schema, aliased: false, .. } if qualifier.schema_reaches(schema.as_deref()) => vec![&items[i]],
+                _ => return Some(None),
+            },
             Some(i) => vec![&items[i]],
             None => return Some(None),
         },
@@ -316,7 +313,7 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
     for (_, item) in candidates {
         let labels = match item {
             Item::Unknown => return Some(None),
-            Item::Table(table) => match table_column(table, &name, host) {
+            Item::Table { schema, table, .. } => match table_column(schema.as_deref(), table, &name, host) {
                 Some(Column::Labelled(labels)) if labels.flagged(column.flags) => Some(Some(labels)),
                 Some(Column::Absent) if qualifier.is_none() => continue,
                 Some(_) => Some(None),
@@ -377,12 +374,17 @@ enum Column {
 
 /// A column as the session's own `SHOW COLUMNS` has it, which reads the table the name resolves to:
 /// `information_schema` lists a table a TEMPORARY table of the same name hides.
-fn table_column(table: &str, column: &str, host: &Host) -> Lazy<Column> {
+fn table_column(schema: Option<&str>, table: &str, column: &str, host: &Host) -> Lazy<Column> {
     // A host writes a value at each `?` of a catalog query, so a name holding one cannot be asked about.
-    if table.contains('?') {
+    if table.contains('?') || schema.is_some_and(|s| s.contains('?')) {
         return Some(Column::Unknown);
     }
-    let sql = format!("SHOW COLUMNS FROM `{}`", table.replace('`', "``"));
+    let quoted = |name: &str| format!("`{}`", name.replace('`', "``"));
+    // A table named with its schema is that schema's, whichever schema the session is in.
+    let sql = match schema {
+        Some(schema) => format!("SHOW COLUMNS FROM {} FROM {}", quoted(table), quoted(schema)),
+        None => format!("SHOW COLUMNS FROM {}", quoted(table)),
+    };
     // A host stops the analysis on a catalog query the server refuses, and answers a prepare with
     // the error: what the server will not show leaves the column's labels unread.
     if host.describe(&sql)?.is_err() {
@@ -466,10 +468,12 @@ mod tests {
             },
             other => panic!("{other:?}"),
         };
-        assert_eq!(reference(&expr("role")), Some((None, "role")));
-        assert_eq!(reference(&expr("x.role")), Some((Some("x"), "role")));
-        assert_eq!(reference(&expr("(x.role)")), Some((Some("x"), "role")));
-        assert_eq!(reference(&expr("app.x.role")), None);
-        assert_eq!(reference(&expr("concat(role)")), None);
+        let named = |schema, table| Some(TableName { schema, table });
+        assert_eq!(column_reference(&expr("role")), Some((None, "role")));
+        assert_eq!(column_reference(&expr("x.role")), Some((named(None, "x"), "role")));
+        assert_eq!(column_reference(&expr("(x.role)")), Some((named(None, "x"), "role")));
+        assert_eq!(column_reference(&expr("app.x.role")), Some((named(Some("app"), "x"), "role")));
+        assert_eq!(column_reference(&expr("`app`.`x`.`role`")), Some((named(Some("app"), "x"), "role")));
+        assert_eq!(column_reference(&expr("concat(role)")), None);
     }
 }
