@@ -1,0 +1,1 @@
+insert into notes (id, body) select j.id, j.body from json_table(:notes::json('{"type": "array", "items": {"type": "object"}}'), '$[*]' columns (id int path '$.id', body text path '$.body')) as j where j.body is not null

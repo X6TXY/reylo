@@ -560,7 +560,7 @@ MySQL has no `::` casts, so Reylo turns `:p::type` into MySQL's `CAST`. It also 
 
 The check rejects an integer out of range, a decimal with too many digits, and a date that doesn't exist.
 
-A `json_table` text column takes the connection's collation. Comparing it with a column of another collation fails with "Illegal mix of collations", so name the column's:
+A `json_table` text column takes the connection's collation, and each driver sets its own. Where a statement compares, sorts, groups or deduplicates one, name its collation:
 
 ```sql
 select u.id from users u
@@ -569,9 +569,9 @@ join json_table(:names, '$[*]' columns (
 )) as j on j.name = u.name
 ```
 
-A `cast(… as char)` takes the connection's collation too. Prefer `::text`, which takes the column's.
+Without one, the type check refuses the statement. A column that's only returned or inserted needs none. An `enum` or `set` column always names one, since its labels are matched in that collation.
 
-The type check prepares under mysql2's default collation, `utf8mb4_unicode_ci`. Another connection can refuse such a comparison when it runs: one with a `charset` in its URL, or Bun.sql's<Rust> or sqlx 0.9's</Rust>. Naming the collation makes it run on any connection.
+A `cast(… as char)` takes the connection's collation too. Prefer `::text`, which takes the column's.
 
 ## Database errors
 

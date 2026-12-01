@@ -127,7 +127,7 @@ impl Dialect {
             #[cfg(feature = "sqlite")]
             Dialect::Sqlite => Some(reylo_engine::sqlite::cache_fingerprint().to_string()),
             #[cfg(feature = "mysql")]
-            Dialect::Mysql => Some(reylo_engine::mysql::Names::Sqlx.cache_fingerprint()),
+            Dialect::Mysql => Some(reylo_engine::mysql::cache_fingerprint()),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -442,8 +442,6 @@ async fn mysql_fingerprint(conn: &mut Option<mysql_async::Conn>, url: &str) -> R
 async fn mysql_conn<'c>(conn: &'c mut Option<mysql_async::Conn>, url: &str) -> Result<&'c mut mysql_async::Conn, Failure> {
     if conn.is_none() {
         let mut opened = reylo_engine::mysql::open(url).await?.0;
-        // sqlx 0.9's own session, whose collation text that names none takes.
-        reylo_engine::mysql::Names::Sqlx.set(&mut opened).await;
         // Waiting on a table's lock at most as long as the type check does.
         reylo_engine::mysql::bound_lock_wait(&mut opened).await;
         *conn = Some(opened);
@@ -899,28 +897,6 @@ mod tests {
         labels.sort();
         labels.dedup();
         labels
-    }
-
-    /// A Rust build prepares in sqlx 0.9's session, and shares no analysis with the type check, which
-    /// prepares in mysql2's. The generator, the build script and the macro all analyze through here.
-    #[cfg(feature = "mysql")]
-    #[test]
-    fn a_mysql_build_prepares_in_sqlxs_session_and_keeps_its_own_analyses() {
-        use mysql_async::prelude::Queryable;
-        use reylo_engine::mysql::Names;
-        assert_ne!(Names::Sqlx.cache_fingerprint(), Names::Mysql2.cache_fingerprint());
-        assert_eq!(super::Dialect::Mysql.fingerprint(), Some(Names::Sqlx.cache_fingerprint()));
-        let Ok(server) = std::env::var("REYLO_TEST_MYSQL") else { return };
-        let (session, default, mysql2) = super::runtime().unwrap().block_on(async {
-            let mut kept = None;
-            let conn = super::mysql_conn(&mut kept, &server).await.ok().unwrap();
-            let session: String = conn.query_first("select @@collation_connection").await.unwrap().unwrap();
-            let default: String = conn.query_first("select collation_name from information_schema.collations where character_set_name = 'utf8mb4' and is_default = 'Yes'").await.unwrap().unwrap();
-            Names::Mysql2.set(conn).await;
-            (session, default, conn.query_first::<String, _>("select @@collation_connection").await.unwrap().unwrap())
-        });
-        assert_eq!(session, default);
-        assert_eq!(mysql2, "utf8mb4_unicode_ci");
     }
 
     /// The Postgres test's, on MySQL.

@@ -1,0 +1,441 @@
+//! Where a JSON_TABLE column's collation would decide a statement's result.
+//!
+//! MySQL gives a JSON_TABLE column of a character type the connection's collation unless its
+//! definition names one, and every driver opens its own: mysql2 `utf8mb4_unicode_ci`, Rust's sqlx
+//! 0.9 the server's, go-sql-driver `utf8mb4_general_ci`. Wherever the column's value is compared,
+//! sorted, grouped, deduplicated, searched or turned into another text, the result follows that
+//! collation, so the same statement returns other rows on another connection, or fails with
+//! "Illegal mix of collations". A value passed through as it is reads the same on every connection:
+//! a column of the statement's own rows, a value it inserts or assigns, a value inside a JSON
+//! document, and a null test.
+//!
+//! So a column that names no collation may appear only in those places. Any other place is refused,
+//! read off the parser's tree of the statement: every reference that could name the column is found,
+//! whatever expression holds it, and a place this list does not know is refused, so the check never
+//! lets a session-dependent statement through, at the cost of refusing a few that are safe, whose fix
+//! is the same `collate`. An ENUM or a SET column that names none matches a value to its labels in the
+//! connection's collation, so it is refused where it is defined. A column that names only the
+//! character set `utf8mb4` takes the session's `default_collation_for_utf8mb4`, so it counts as naming
+//! none.
+
+use syntax::mysql::kind_name;
+use syntax::{NodeId, Tree};
+
+/// A place the statement depends on a JSON_TABLE column's collation, as offsets of the text the tree
+/// was read from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+    pub start: usize,
+    pub end: usize,
+    /// The column, as it is written in its JSON_TABLE.
+    pub column: String,
+    /// Refused where it is defined: an ENUM or a SET, whose labels a value matches.
+    pub labels: bool,
+}
+
+/// What a JSON_TABLE column's definition leaves to the connection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Needs {
+    /// Its value's collation.
+    Collation,
+    /// The collation its labels are matched in.
+    Labels,
+}
+
+struct Column {
+    /// The JSON_TABLE's alias, unquoted.
+    alias: Option<String>,
+    name: String,
+    needs: Needs,
+}
+
+/// Each place in `tree` the result depends on the collation of a JSON_TABLE column that names none,
+/// in text order. `written` says whether an offset is text a structured parameter's expansion wrote,
+/// whose JSON_TABLEs name their own collations or read through one.
+pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
+    let parents = parents(tree);
+    let mut columns = Vec::new();
+    let mut out = Vec::new();
+    for id in 0..tree.nodes.len() as NodeId {
+        if kind(tree, id) == "JsonTable" && !written(tree.node(id).start as usize) {
+            let alias = parents[id as usize].and_then(|factor| alias(tree, factor));
+            json_columns(tree, id, &alias, &mut columns, &mut out);
+        }
+    }
+    if columns.is_empty() {
+        return out;
+    }
+    let matches = |qualifier: Option<&str>, name: &str| columns.iter().filter(move |c| c.needs == Needs::Collation && c.name.eq_ignore_ascii_case(name) && qualifier.is_none_or(|q| c.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(q)))).collect::<Vec<_>>();
+    for id in 0..tree.nodes.len() as NodeId {
+        let node = tree.node(id);
+        if written(node.start as usize) {
+            continue;
+        }
+        let refuse = |column: &str| Refusal { start: node.start as usize, end: node.end as usize, column: column.to_string(), labels: false };
+        match kind(tree, id) {
+            "SimpleIdent" => {
+                let parts: Vec<String> = tree.children(id).iter().filter(|&&c| kind(tree, c) == "Identifier").map(|&c| unquote(tree.slice(c))).collect();
+                let (qualifier, name) = match parts.as_slice() {
+                    [name] => (None, name),
+                    [qualifier, name] => (Some(qualifier.as_str()), name),
+                    _ => continue,
+                };
+                if let Some(c) = matches(qualifier, name).first() {
+                    if !passes_through(tree, &parents, id) {
+                        out.push(refuse(&c.name));
+                    }
+                }
+            }
+            // A column a USING list joins on is compared.
+            "ColumnName" if parents[id as usize].is_some_and(|p| kind(tree, p) == "ColumnNameList" && under(tree, &parents, p, "JoinTable")) => {
+                let name = tree.children(id).iter().filter(|&&c| kind(tree, c) == "Identifier").map(|&c| unquote(tree.slice(c))).last().unwrap_or_default();
+                if let Some(c) = matches(None, &name).first() {
+                    out.push(refuse(&c.name));
+                }
+            }
+            // A natural join compares every column the two sides share.
+            "JoinTable" if tree.children(id).iter().any(|&c| kind(tree, c) == "\"NATURAL\"") => {
+                if let Some(c) = columns.iter().find(|c| c.needs == Needs::Collation) {
+                    out.push(refuse(&c.name));
+                }
+            }
+            // A `*` passes every column through, where a column of the statement's rows would.
+            "Field" if tree.children(id).iter().any(|&c| kind(tree, c) == "'*'") => {
+                let qualifier = match tree.children(id) {
+                    [q, _, _] => Some(unquote(tree.slice(*q))),
+                    _ => None,
+                };
+                if let Some(c) = columns.iter().find(|c| c.needs == Needs::Collation && qualifier.as_deref().is_none_or(|q| c.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(q)))) {
+                    if !projected(tree, &parents, id, None) {
+                        out.push(refuse(&c.name));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.sort_by_key(|r| r.start);
+    out
+}
+
+fn kind(tree: &Tree, id: NodeId) -> &'static str {
+    kind_name(tree.node(id).kind)
+}
+
+fn parents(tree: &Tree) -> Vec<Option<NodeId>> {
+    let mut parents = vec![None; tree.nodes.len()];
+    for id in 0..tree.nodes.len() as NodeId {
+        for &c in tree.children(id) {
+            parents[c as usize] = Some(id);
+        }
+    }
+    parents
+}
+
+fn under(tree: &Tree, parents: &[Option<NodeId>], id: NodeId, wanted: &str) -> bool {
+    std::iter::successors(Some(id), |&n| parents[n as usize]).any(|n| kind(tree, n) == wanted)
+}
+
+/// A name as MySQL reads it: in backquotes, or in double quotes under ANSI_QUOTES, its quote doubled
+/// inside.
+fn unquote(text: &str) -> String {
+    for q in ['`', '"'] {
+        if let Some(inner) = text.strip_prefix(q).and_then(|t| t.strip_suffix(q)).filter(|_| text.len() > 1) {
+            return inner.replace(&format!("{q}{q}"), &q.to_string());
+        }
+    }
+    text.to_string()
+}
+
+/// The alias of the JSON_TABLE a table factor holds.
+fn alias(tree: &Tree, factor: NodeId) -> Option<String> {
+    let mut found = None;
+    let mut stack: Vec<NodeId> = tree.children(factor).iter().copied().filter(|&c| kind(tree, c) != "JsonTable").collect();
+    while let Some(n) = stack.pop() {
+        if kind(tree, n) == "Identifier" {
+            found = Some(unquote(tree.slice(n)));
+        } else {
+            stack.extend(tree.children(n).iter().copied());
+        }
+    }
+    found
+}
+
+/// The columns of a JSON_TABLE's COLUMNS list that leave their collation to the connection, nested
+/// ones included; each ENUM or SET among them is refused where it is defined.
+fn json_columns(tree: &Tree, id: NodeId, alias: &Option<String>, columns: &mut Vec<Column>, out: &mut Vec<Refusal>) {
+    for &c in tree.children(id) {
+        match kind(tree, c) {
+            "JsonTableColumn" => {
+                let kids = tree.children(c);
+                let named = kids.first().is_some_and(|&n| kind(tree, n) == "Identifier") && kids.get(1).is_some_and(|&t| kind(tree, t) == "RoutineType");
+                if named {
+                    let name = unquote(tree.slice(kids[0]));
+                    if let Some(needs) = needs(tree, kids[1]) {
+                        if needs == Needs::Labels {
+                            let n = tree.node(c);
+                            out.push(Refusal { start: n.start as usize, end: n.end as usize, column: name.clone(), labels: true });
+                        }
+                        columns.push(Column { alias: alias.clone(), name, needs });
+                    }
+                }
+                json_columns(tree, c, alias, columns, out);
+            }
+            _ => json_columns(tree, c, alias, columns, out),
+        }
+    }
+}
+
+/// What a column's type leaves to the connection. Only a binary string, a number, a date or a time, JSON
+/// and a spatial type have no collation; any other type does, so a type this does not know counts as
+/// one that has.
+fn needs(tree: &Tree, routine: NodeId) -> Option<Needs> {
+    let kids = tree.children(routine);
+    // `type COLLATE name`: the collation is named.
+    if kids.iter().any(|&k| kind(tree, k) == "\"COLLATE\"") || kids.len() > 1 {
+        return None;
+    }
+    let field = *kids.first()?;
+    let ty = tree.children(field).first().copied().unwrap_or(field);
+    if kind(tree, ty) != "StringType" {
+        return None;
+    }
+    let string = tree.children(ty);
+    let first = string.first().map(|&s| kind(tree, s)).unwrap_or_default();
+    if matches!(first, "\"BINARY\"" | "\"VARBINARY\"" | "BlobType" | "\"JSON\"") {
+        return None;
+    }
+    // `BINARY` after the type is its character set's binary collation; a named character set other
+    // than utf8mb4 has one default collation, where utf8mb4's is the session's.
+    let mut leaves = Vec::new();
+    for &s in string.iter().skip(1) {
+        collect_leaves(tree, s, &mut leaves);
+    }
+    if leaves.iter().any(|&l| kind(tree, l) == "\"BINARY\"" || kind(tree, l) == "\"COLLATE\"") {
+        return None;
+    }
+    let charset = leaves.iter().position(|&l| matches!(kind(tree, l), "\"CHARSET\"" | "\"SET\"" | "\"CHARACTER\"")).and_then(|at| leaves[at..].iter().find(|&&l| !matches!(kind(tree, l), "\"CHARSET\"" | "\"SET\"" | "\"CHARACTER\"")));
+    if let Some(&name) = charset {
+        if !unquote(tree.slice(name)).eq_ignore_ascii_case("utf8mb4") {
+            return None;
+        }
+    }
+    Some(if matches!(first, "\"ENUM\"" | "\"SET\"") { Needs::Labels } else { Needs::Collation })
+}
+
+fn collect_leaves(tree: &Tree, id: NodeId, out: &mut Vec<NodeId>) {
+    if tree.node(id).leaf {
+        out.push(id);
+    }
+    for &c in tree.children(id) {
+        collect_leaves(tree, c, out);
+    }
+}
+
+/// Whether the reference at `id` passes the value through as it is: up through nodes that only wrap
+/// it, to a column of the statement's own rows, an assigned value, a JSON constructor's argument or a
+/// null test, or under an explicit COLLATE.
+fn passes_through(tree: &Tree, parents: &[Option<NodeId>], id: NodeId) -> bool {
+    let mut cur = id;
+    while let Some(p) = parents[cur as usize] {
+        let kids = tree.children(p);
+        match kind(tree, p) {
+            "SimpleExpr" | "BitExpr" | "PredicateExpr" | "BoolPri" | "Expression" if kids.len() == 1 => cur = p,
+            // `x IS [NOT] NULL`.
+            "BoolPri" if kids.len() == 3 && kind(tree, kids[2]) == "\"NULL\"" && kind(tree, kids[1]) == "IsOrNotOp" => return true,
+            // `x COLLATE name`: the value's collation is the one named.
+            "SimpleExpr" if kids.get(1).is_some_and(|&k| kind(tree, k) == "\"COLLATE\"") && kids[0] == cur => return true,
+            "Field" => return projected(tree, parents, p, Some(cur)),
+            "ExprOrDefault" => return parents[p as usize].is_some_and(|a| kind(tree, a) == "Assignment"),
+            "SumExpr" => return kids.first().is_some_and(|&k| matches!(kind(tree, k), "\"JSON_ARRAYAGG\"" | "\"JSON_OBJECTAGG\"")),
+            "ExpressionList" | "ExpressionListOpt" => {
+                let mut list = p;
+                while let Some(up) = parents[list as usize].filter(|&u| matches!(kind(tree, u), "ExpressionList" | "ExpressionListOpt")) {
+                    list = up;
+                }
+                return parents[list as usize].is_some_and(|f| kind(tree, f) == "FunctionCallGeneric" && tree.children(f).first().is_some_and(|&n| matches!(tree.slice(n).to_ascii_lowercase().as_str(), "json_object" | "json_array")));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether a select-list field passes its value through as a column of the statement's own rows: a
+/// field of the statement's SELECT, or of the SELECT an INSERT or a REPLACE writes, that no DISTINCT,
+/// GROUP BY, HAVING, window, QUALIFY or set operation compares, and that no ORDER BY sorts by its
+/// position or its name. `expr` is the field's expression, where it is one (not a `*`).
+fn projected(tree: &Tree, parents: &[Option<NodeId>], field: NodeId, expr: Option<NodeId>) -> bool {
+    let Some(select) = std::iter::successors(Some(field), |&n| parents[n as usize]).find(|&n| kind(tree, n) == "SelectStmt") else { return false };
+    // The SELECT is the statement's, past a WITH clause, or the rows an INSERT or a REPLACE writes.
+    let mut up = select;
+    if let Some(p) = parents[up as usize].filter(|&p| kind(tree, p) == "SelectStmtWithClause" && tree.children(p).last() == Some(&up)) {
+        up = p;
+    }
+    let ok = match parents[up as usize].map(|p| kind(tree, p)) {
+        Some("Statement") => true,
+        Some("InsertValues") => parents[parents[up as usize].unwrap() as usize].is_some_and(|w| matches!(kind(tree, w), "InsertIntoStmt" | "ReplaceIntoStmt")),
+        _ => false,
+    };
+    if !ok {
+        return false;
+    }
+    let mut parts = Vec::new();
+    let mut stack = vec![select];
+    while let Some(n) = stack.pop() {
+        match kind(tree, n) {
+            "SelectStmtOpts" | "SelectStmtGroup" | "HavingClause" | "WindowClauseOptional" | "QualifyClause" | "OrderByOptional" => parts.push(n),
+            // Another SELECT's clauses are its own.
+            "SubSelect" | "SetOprStmt" => {}
+            _ => stack.extend(tree.children(n).iter().copied()),
+        }
+    }
+    // The name the field's column goes by: its alias, else the name it reads.
+    let output = expr.map(|e| {
+        let mut leaves = Vec::new();
+        collect_leaves(tree, tree.children(field).get(1).copied().unwrap_or(e), &mut leaves);
+        if leaves.is_empty() {
+            collect_leaves(tree, e, &mut leaves);
+        }
+        leaves.last().map(|&l| unquote(tree.slice(l))).unwrap_or_default()
+    });
+    for part in parts {
+        let mut leaves = Vec::new();
+        collect_leaves(tree, part, &mut leaves);
+        match kind(tree, part) {
+            "SelectStmtOpts" if leaves.iter().any(|&l| matches!(kind(tree, l), "\"DISTINCT\"" | "\"DISTINCTROW\"")) => return false,
+            "SelectStmtGroup" | "HavingClause" | "WindowClauseOptional" | "QualifyClause" if !leaves.is_empty() => return false,
+            // An ORDER BY item that is a position, or a bare name the field's column may go by.
+            "OrderByOptional" => {
+                for item in descendants(tree, part).filter(|&n| kind(tree, n) == "ByItem") {
+                    let Some(&expr) = tree.children(item).first() else { continue };
+                    let inner = collapse(tree, expr);
+                    let position = tree.node(inner).leaf && tree.slice(inner).bytes().all(|b| b.is_ascii_digit());
+                    let named = kind(tree, inner) == "SimpleIdent" && tree.children(inner).len() == 1 && output.as_deref().is_none_or(|out| unquote(tree.slice(inner)).eq_ignore_ascii_case(out));
+                    if position || named {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The node `id` only wraps, down a chain of nodes with one child each.
+fn collapse(tree: &Tree, id: NodeId) -> NodeId {
+    let mut n = id;
+    while let [only] = tree.children(n) {
+        if kind(tree, n) == "SimpleIdent" {
+            break;
+        }
+        n = *only;
+    }
+    n
+}
+
+fn descendants<'t>(tree: &'t Tree, id: NodeId) -> impl Iterator<Item = NodeId> + 't {
+    let mut stack = vec![id];
+    std::iter::from_fn(move || {
+        let n = stack.pop()?;
+        stack.extend(tree.children(n).iter().rev().copied());
+        Some(n)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const JT: &str = "json_table(?, '$[*]' columns (v varchar(9) path '$', n int path '$.n', k varchar(9) collate utf8mb4_bin path '$.k', l varchar(9) character set latin1 path '$.l'))";
+
+    /// The columns each statement is refused for, `#` standing for the JSON_TABLE above.
+    fn refused(sql: &str) -> Vec<String> {
+        let sql = sql.replace('#', JT);
+        let tree = syntax::mysql::parse_tree(&sql);
+        assert!(tree.errors.is_empty(), "{sql}: {:?}", tree.errors);
+        refusals(&tree, &|_| false).into_iter().map(|r| format!("{}{}", r.column, if r.labels { " (labels)" } else { "" })).collect()
+    }
+
+    #[test]
+    fn a_value_passed_through_as_it_is_needs_no_collation() {
+        for sql in [
+            "select j.v, v, j.n from # j",
+            "select j.v as name from # j order by j.n",
+            "select * from # j",
+            "select j.* from # j limit 3",
+            "insert into t (a, b) select j.v, j.n from # j",
+            "insert into t (a) with x as (select 1) select j.v from # j",
+            "with x as (select 1) select j.v from # j",
+            "insert into t (a) select j.n from # j on duplicate key update a = j.v",
+            "update t join # j on t.id = j.n set t.a = j.v",
+            "select json_object('v', j.v), json_array(j.v, 1), json_arrayagg(j.v), json_objectagg(j.v, j.n) from # j",
+            "select j.n from # j where j.v is not null and j.v is null",
+            "select j.n from # j where j.v collate utf8mb4_bin = 'a'",
+            "select j.n from # j where j.k = 'a' and j.l = 'a' group by j.k order by j.l",
+            "select distinct j.n from # j",
+            "select u.v from u join # j on u.id = j.n where u.v = 'a'",
+        ] {
+            assert_eq!(refused(sql), Vec::<String>::new(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_value_compared_sorted_grouped_or_turned_into_other_text_is_refused() {
+        for sql in [
+            "select j.n from # j where j.v = 'a'",
+            "select j.n from # j where v in ('a', 'b')",
+            "select j.n from # j where j.v like 'a%'",
+            "select j.n from # j join u on u.v = j.v",
+            "select j.n from # j join u using (v)",
+            "select j.n from # j natural join u",
+            "select distinct j.v from # j",
+            "select distinct * from # j",
+            "select j.v from # j group by j.v",
+            "select j.v as x from # j order by x",
+            "select j.v from # j order by 1",
+            "select j.v from # j order by j.v",
+            "select j.v from # j union all select v from u",
+            "select max(j.v) from # j",
+            "select count(*) over (partition by j.v) from # j",
+            "select upper(j.v), concat(j.v, '!') from # j",
+            "select case j.v when 'a' then 1 end from # j",
+            "select (select j.v from # j limit 1)",
+            "select r.v from (select j.v from # j) r",
+            "with r as (select j.v from # j) select r.n from r",
+            "select n from u where u.v in (select j.v from # j)",
+            "update t join # j on t.a = j.v set t.b = 1",
+            "delete t from t join # j on t.a = j.v",
+            "insert into t (a) select j.n from # j on duplicate key update a = if(j.v = 'a', 1, 0)",
+            "select j.n from # j where json_extract(j.v, '$') = 1",
+            "select cast(j.v as char) from # j",
+        ] {
+            assert!(!refused(sql).is_empty(), "{sql}");
+            assert!(refused(sql).iter().all(|c| c == "v"), "{sql}: {:?}", refused(sql));
+        }
+    }
+
+    #[test]
+    fn an_enum_or_a_set_is_refused_where_it_is_defined_and_a_utf8mb4_column_needs_its_collation() {
+        let tree = syntax::mysql::parse_tree("select j.e, j.s from json_table(?, '$' columns (e enum('a', 'b') path '$.e', s set('a') path '$.s', f enum('a') collate utf8mb4_bin path '$.f')) j");
+        assert_eq!(refusals(&tree, &|_| false).iter().map(|r| (r.column.as_str(), r.labels)).collect::<Vec<_>>(), [("e", true), ("s", true)]);
+        let tree = syntax::mysql::parse_tree("select j.n from json_table(?, '$' columns (c varchar(9) character set utf8mb4 path '$', n int path '$.n')) j where j.c = 'a'");
+        assert_eq!(refusals(&tree, &|_| false).iter().map(|r| r.column.as_str()).collect::<Vec<_>>(), ["c"]);
+    }
+
+    #[test]
+    fn a_column_a_nested_path_defines_counts_and_text_an_expansion_wrote_does_not() {
+        let sql = "select t.n from json_table(?, '$' columns (nested path '$.t[*]' columns (tag varchar(9) path '$'), n int path '$.n')) t where t.tag = 'a'";
+        assert_eq!(refused(sql), ["tag"]);
+        let tree = syntax::mysql::parse_tree(sql);
+        assert!(refusals(&tree, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn a_name_of_another_table_or_scope_is_not_the_columns() {
+        assert_eq!(refused("select u.v from u, # j where u.v = 'a' and j.n = 1"), Vec::<String>::new());
+        // An unqualified name may be the column, so it counts.
+        assert_eq!(refused("select n from u, # j where v = 'a'"), ["v"]);
+    }
+}

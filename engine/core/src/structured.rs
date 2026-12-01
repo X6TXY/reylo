@@ -1705,7 +1705,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         if lex::MysqlText::ALL.iter().any(|&other| other != text && read_as(sql, dialect, other) != first) {
             match session_text(host)? {
                 Some(session) => text = session,
-                None => return inner(sql, &[]),
+                None => return inner(sql, &[], &[]),
             }
         }
     }

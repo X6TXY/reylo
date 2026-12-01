@@ -399,44 +399,41 @@ test("MySQL: a JSON value nothing constrains is Json, and its parameter's null i
   }
 });
 
-test("MySQL: a JSON_TABLE runs as written, its text columns in the collation of mysql2's session, and one a column of another collation refuses says how to name its own", { skip: mysqlLive }, async () => {
-  const own = await mysqlDatabase("reylo_json_table_collation", "create table people (id int primary key, name varchar(40) not null, legacy varchar(40) collate utf8mb4_unicode_ci not null, general varchar(40) collate utf8mb4_general_ci); insert into people (id, name, legacy) values (1, 'Ada', 'Ada'), (2, 'Alan', 'Alan'); create table notes (id int primary key, body text not null, data blob, other varchar(40) collate utf8mb4_unicode_ci)");
+test("MySQL: a JSON_TABLE column that names no collation passes its value through, and where the connection's collation would decide the result the type check refuses it", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_table_collation", "create table people (id int primary key, name varchar(40) not null, legacy varchar(40) collate utf8mb4_unicode_ci not null); insert into people values (1, 'Ada', 'Ada'), (2, 'Alan', 'Alan'); create table notes (id int primary key, body text not null)");
   const root = project(own.url, "mysql2");
   const table = (column: string) => `json_table(:names::json('{"type": "array", "items": {"type": "string"}}'), '$[*]' columns (${column} path '$')) as j`;
+  const rows = async (query: { run(db: unknown, params: unknown): Promise<unknown> }, params: unknown) => ((await query.run(own.db, params)) as object[]).map((r) => ({ ...r }));
   try {
     const collation = ((await own.rows("select @@collation_database as collation")) as { collation: string }[])[0]!.collation;
-    // mysql2 connects with utf8mb4_unicode_ci, which a column of that collation compares with, as the type check's session does.
-    const legacy = await built(root, "legacy", `select p.id from people p join ${table("n varchar(40)")} on p.legacy = j.n order by p.id\n`);
-    assert.deepEqual(((await legacy.run(own.db, { names: ["Alan"] })) as object[]).map((r) => ({ ...r })), [{ id: 2 }]);
-    // A column of the database's collation refuses it, and the statement runs as written either way.
-    await assert.rejects(built(root, "name", `select p.id from people p join ${table("n varchar(40)")} on p.name = j.n\n`), new RegExp(`Illegal mix of collations .*\\. A json_table column of a character type takes the connection's collation where it names none: write the collation of what it is compared with after its type, as \`n VARCHAR\\(40\\) COLLATE ${collation} PATH '\\$'\` for the database's, or pass the rows as a ::rows\\(…\\) parameter`));
-    const named = await built(root, "named", `select p.id from people p join ${table(`n varchar(40) collate ${collation}`)} on p.name = j.n order by p.id\n`);
-    assert.deepEqual(((await named.run(own.db, { names: ["Ada"] })) as object[]).map((r) => ({ ...r })), [{ id: 1 }]);
-    const rows = await built(root, "rows", "select p.id from people p join :names::rows(name varchar(40) not null) as r on r.name = p.name order by p.id\n");
-    assert.deepEqual(((await rows.run(own.db, { names: [{ name: "Ada" }, { name: "Alan" }] })) as object[]).map((r) => ({ ...r })), [{ id: 1 }, { id: 2 }]);
-    // A member that names its character set keeps it.
-    const latin = await built(root, "latin", "select p.id from people p join :names::rows(name varchar(40) character set latin1 not null) as r on r.name = p.name order by p.id\n");
-    assert.deepEqual(((await latin.run(own.db, { names: [{ name: "Alan" }] })) as object[]).map((r) => ({ ...r })), [{ id: 2 }]);
-    // A one-row insert's text compares with its table's column; an upsert that never compares needs nothing.
+    // A value passed through: a column of the statement's rows, a value inserted, a value inside JSON, a null test.
+    const out = await built(root, "out", `select j.n, json_object('n', j.n) as o from ${table("n varchar(40)")} where j.n is not null\n`);
+    assert.deepEqual(await rows(out, { names: ["😀", "a"] }), [{ n: "😀", o: { n: "😀" } }, { n: "a", o: { n: "a" } }]);
+    const insert = await built(root, "insert", `insert into notes (id, body) select 9, j.n from ${table("n varchar(40)")}\n`);
+    await insert.run(own.db, { names: ["Ada"] });
+    assert.deepEqual(await own.rows("select body from notes where id = 9"), [{ body: "Ada" }]);
+    // Where the connection's collation would decide the result, the column is named with the collation to write.
+    const refusal = (column: string) => new RegExp(`The json_table column \`${column}\` names no collation, so the connection's collation would decide the result here: write \`collate ${collation}\`, the database's, after its type`);
+    for (const [name, sql, column] of [
+      ["join", `select p.id from people p join ${table("n varchar(40)")} on p.legacy = j.n\n`, "n"],
+      ["distinct", `select distinct j.n from ${table("n varchar(40)")}\n`, "n"],
+      ["order", `select j.n from ${table("n varchar(40)")} order by j.n\n`, "n"],
+      ["subquery", `select p.id from people p where p.name in (select j.n from ${table("n varchar(40)")})\n`, "n"],
+      ["nested", "select p.id from people p join json_table(:d::json('{\"type\": \"object\"}'), '$' columns (nested path '$.tags[*]' columns (tag varchar(20) path '$'))) as j on p.name = j.tag\n", "tag"],
+      ["beside", `select p.id from people p join :r::rows(a varchar(9) not null) as r on r.a = p.name join ${table("mine varchar(40)")} on p.name = j.mine\n`, "mine"],
+    ] as const) await assert.rejects(built(root, name, sql), refusal(column), name);
+    await assert.rejects(built(root, "labels", "select j.s from json_table(:d::json('{\"type\": \"array\", \"items\": {\"type\": \"string\"}}'), '$[*]' columns (s enum('ready', 'done') path '$')) as j\n"), new RegExp(`The json_table column \`s\` names no collation, so the connection's collation would decide which of its labels a value matches: write \`collate ${collation}\`, the database's, after its type`));
+    // Named, the same statements type and run on any connection.
+    const named = await built(root, "named", `select distinct p.id from people p join ${table(`n varchar(40) collate ${collation}`)} on p.name = j.n order by p.id\n`);
+    assert.deepEqual(await rows(named, { names: ["Ada", "ada"] }), [{ id: 1 }]);
+    // A parameter's expansion names its own collation, so its rows compare as they are.
+    const expanded = await built(root, "rows", "select p.id from people p join :names::rows(name varchar(40) not null) as r on r.name = p.name order by p.id\n");
+    assert.deepEqual(await rows(expanded, { names: [{ name: "Ada" }, { name: "Alan" }] }), [{ id: 1 }, { id: 2 }]);
     const one = await built(root, "one", "insert into notes :n::row(id int not null, body text not null) on duplicate key update body = if(notes.body = n.body, concat(n.body, '!'), n.body)\n");
     for (const [body, stored] of [["a", "a"], ["A", "A!"], ["b", "b"]] as const) {
       await one.run(own.db, { n: { id: 1, body } });
       assert.deepEqual(await own.rows("select body from notes where id = 1"), [{ body: stored }]);
     }
-    // The hint goes by the error's number, of two operands (1267), three (1270) and a UNION's (1271), in a nested column too, and only where the author wrote a column that names no collation.
-    const hint = /Illegal mix of collations.*\. A json_table column of a character type takes/;
-    for (const [name, sql] of [
-      ["three", `select p.id from people p join ${table("n varchar(40)")} on p.name between j.n and p.general\n`],
-      ["union", `select name from people union select j.n from ${table("n varchar(40)")}\n`],
-      ["nested", "select p.id from people p join json_table(:d::json('{\"type\": \"object\"}'), '$' columns (nested path '$.tags[*]' columns (tag varchar(20) path '$'))) as j on p.name = j.tag\n"],
-    ] as const) await assert.rejects(built(root, name, sql), hint, name);
-    for (const [name, sql] of [
-      ["columns", "select id from people where name = legacy\n"],
-      ["read", "select p.id from people p join :r::rows(a varchar(9) not null) as r on r.a = p.name where p.name = p.legacy\n"],
-      ["bytes", "insert into notes :n::row(id int not null, body text not null, data blob) on duplicate key update body = if(notes.body = notes.other, 'a', 'b')\n"],
-    ] as const) await assert.rejects(built(root, name, sql), (e: Error) => /Illegal mix of collations/.test(e.message) && !/json_table column/.test(e.message), name);
-    // With one of the author's beside a parameter's expansion, the one named is the author's.
-    await assert.rejects(built(root, "beside", `select p.id from people p join :r::rows(a varchar(9) not null) as r on r.a = p.name join ${table("mine varchar(40)")} on p.name = j.mine\n`), /as `mine VARCHAR\(40\) COLLATE/);
   } finally {
     await closeSessions();
     await own.drop();

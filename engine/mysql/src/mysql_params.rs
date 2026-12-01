@@ -592,7 +592,7 @@ fn refuses_null(clause: &str, column: &str) -> bool {
 /// schema is left out, since the catalog is read from the current one; a write that names one, or
 /// that writes through something that is no table, lists nothing it writes.
 pub(crate) fn tables(statement: &Statement) -> Tables {
-    let mut walk = Walk::default();
+    let mut walk = Walk { tables: Vec::new(), by_schema: false };
     walk.statement(statement, &Env::default());
     let target = |relation: &TableFactor| match relation {
         TableFactor::Table { name, .. } => table_name(name),
@@ -829,43 +829,18 @@ struct Env {
 }
 
 /// A walk of the statement for the tables of the current schema its FROM items read.
-#[derive(Default)]
 struct Walk {
     /// Each table of the current schema a FROM item reads, as the statement names it.
     tables: Vec<String>,
     /// A FROM item names a table by its schema (`db.t`), which `tables` leaves out, or is one the
     /// walk doesn't read.
     by_schema: bool,
-    /// Each column of a character type a JSON_TABLE declares with no character set or collation,
-    /// nested ones included.
-    uncollated: Vec<ast::JsonTableNamedColumn>,
-}
-
-/// The columns of a character type the statement's JSON_TABLEs declare with no character set or
-/// collation, in text order: MySQL gives each the connection's collation, with the coercibility of a
-/// table's column, so comparing one with a column of another collation fails with "Illegal mix of
-/// collations".
-pub(crate) fn uncollated_json_columns(statement: &Statement) -> Vec<ast::JsonTableNamedColumn> {
-    let mut walk = Walk::default();
-    walk.statement(statement, &Env::default());
-    walk.uncollated
-}
-
-/// The named columns of a JSON_TABLE's COLUMNS, nested ones included.
-fn named_columns<'c>(columns: &'c [ast::JsonTableColumn], out: &mut Vec<&'c ast::JsonTableNamedColumn>) {
-    for c in columns {
-        match c {
-            ast::JsonTableColumn::Named(named) => out.push(named),
-            ast::JsonTableColumn::Nested(nested) => named_columns(&nested.columns, out),
-            ast::JsonTableColumn::ForOrdinality(_) => {}
-        }
-    }
 }
 
 /// Whether a FROM item of the statement names a table by its schema (`db.t`, its own schema's
 /// included), which [`tables`] leaves out, or is one its walk doesn't read.
 pub(crate) fn reads_by_schema(statement: &Statement) -> bool {
-    let mut walk = Walk::default();
+    let mut walk = Walk { tables: Vec::new(), by_schema: false };
     walk.statement(statement, &Env::default());
     walk.by_schema
 }
@@ -1025,14 +1000,7 @@ impl Walk {
             }
             TableFactor::Derived { subquery, .. } => self.query(subquery, env),
             TableFactor::NestedJoin { table_with_joins, .. } => self.items(table_with_joins, env, on),
-            TableFactor::JsonTable { json_expr, columns, .. } => {
-                let mut named = Vec::new();
-                named_columns(columns, &mut named);
-                use ast::DataType as T;
-                let text = |t: &T| matches!(t, T::Char(_) | T::Character(_) | T::Varchar(_) | T::CharVarying(_) | T::CharacterVarying(_) | T::Text | T::TinyText | T::MediumText | T::LongText);
-                self.uncollated.extend(named.into_iter().filter(|c| text(&c.r#type) && c.character_set.is_none() && c.collation.is_none()).cloned());
-                self.expr(json_expr, env)
-            }
+            TableFactor::JsonTable { json_expr, .. } => self.expr(json_expr, env),
             TableFactor::TableFunction { expr, .. } => self.expr(expr, env),
             // A FROM item the walk doesn't read may reach tables it can't list, as a table named by
             // its schema does.

@@ -253,6 +253,24 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // A statement that nests deeper than the engine reads is the server's to describe alone, which
     // fails nothing, since its types are still sound, but is said on the hover.
     let notes = if past_bounds { vec![too_deep_note()] } else { Vec::new() };
+    // A JSON_TABLE column that names no collation, where the connection's collation would decide
+    // the result (`mysql_json_collation`): refused before the prepare's own error, which can only
+    // say that two collations met, and only on some connections.
+    let tree = syntax::mysql::parse_tree_with(&rewritten.sql, dialect.options());
+    let expanded = |at: usize| written.iter().any(|&(start, end)| (start..end).contains(&rewritten.to_original(at)));
+    if let Some(r) = crate::mysql_json_collation::refusals(&tree, &expanded).into_iter().next() {
+        let named = match crate::structured::Server::of(server.as_deref().unwrap_or_default()).collation {
+            Some((charset, collation)) if charset.eq_ignore_ascii_case("utf8mb4") => format!("`collate {collation}`, the database's,"),
+            _ => "a `collate`".to_string(),
+        };
+        let message = if r.labels {
+            format!("The json_table column `{}` names no collation, so the connection's collation would decide which of its labels a value matches: write {named} after its type", r.column)
+        } else {
+            format!("The json_table column `{}` names no collation, so the connection's collation would decide the result here: write {named} after its type", r.column)
+        };
+        let (start, end) = (rewritten.to_original(r.start), rewritten.to_original(r.end));
+        return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start, length: end.saturating_sub(start).max(1), code: 10, server_code: None }]));
+    }
     let raw = match raw {
         Ok(r) => r,
         Err(e) => {
@@ -263,13 +281,6 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 None => e.message.clone(),
             };
             let message = if matches!(statement, lex::Statement::Command(_)) { lex::refused_command(&message) } else { message };
-            let message = match (e.code.as_deref(), &read) {
-                (Some(code), Some(statement)) if MIXED_COLLATIONS.contains(&code) => {
-                    let expanded = |at: usize| written.iter().any(|&(start, end)| (start..end).contains(&rewritten.to_original(at)));
-                    collation_hint(message, statement, &rewritten.sql, &expanded, server.as_deref().ok())
-                }
-                _ => message,
-            };
             return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, vec![Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: 6, server_code: e.code.clone() }]));
         }
     };
@@ -2737,36 +2748,6 @@ fn vectors_as_text(rewritten: lex::Rewritten, raw: &MysqlDescribe) -> lex::Rewri
     let moved = |p: usize| rewritten.spans.iter().zip(&spans).filter(|((_, _, _, re), _)| *re <= p).last().map_or(p, |((_, _, _, re), (_, _, _, new_re))| p - re + new_re);
     let inserted = rewritten.inserted.iter().map(|&(at, rs, re)| (at, moved(rs), moved(re))).collect();
     lex::Rewritten { sql, order: rewritten.order, spans, inserted }
-}
-
-/// The errors MySQL raises for an illegal mix of collations, of two, three or more operands, as the
-/// host reports their numbers.
-const MIXED_COLLATIONS: [&str; 3] = ["1267", "1270", "1271"];
-
-/// A refusal for a mix of collations, with how to fix it where the statement has a JSON_TABLE
-/// column of a character type that names no collation, which takes the connection's
-/// ([`crate::mysql_params::uncollated_json_columns`]), in text the author wrote (`expanded` says
-/// whether the byte of `sql` is in a structured parameter's expansion): the column written with the collation of what
-/// it meets, shown with the database's, or the rows passed as a `::rows(…)` parameter, whose text
-/// takes the database's collation. The statement runs as written either way.
-fn collation_hint(message: String, statement: &Statement, sql: &str, expanded: &dyn Fn(usize) -> bool, server: Option<&[Vec<Value>]>) -> String {
-    // The byte a column's path starts at, which the parser gives by its line and its character in
-    // it: a value has a place, where a name has none.
-    let at = |line: u64, column: u64| {
-        let start: usize = sql.split_inclusive('\n').take(line.saturating_sub(1) as usize).map(str::len).sum();
-        start + sql[start..].chars().take(column.saturating_sub(1) as usize).map(char::len_utf8).sum::<usize>()
-    };
-    let author = |c: &ast::JsonTableNamedColumn| !expanded(at(c.path.span.start.line, c.path.span.start.column));
-    let Some(mut column) = crate::mysql_params::uncollated_json_columns(statement).into_iter().find(author) else { return message };
-    // A character set other than JSON's own would convert the JSON's text into it.
-    let example = match crate::structured::Server::of(server.unwrap_or_default()).collation {
-        Some((charset, collation)) if charset.eq_ignore_ascii_case("utf8mb4") => {
-            column.collation = Some(ast::ObjectName::from(vec![ast::Ident::new(collation)]));
-            format!(", as `{column}` for the database's")
-        }
-        _ => String::new(),
-    };
-    format!("{message}. A json_table column of a character type takes the connection's collation where it names none: write the collation of what it is compared with after its type{example}, or pass the rows as a ::rows(…) parameter")
 }
 
 /// The name mysql2 gives a server error (`err.code`), which a message prints after the server's
