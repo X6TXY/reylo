@@ -1,3 +1,4 @@
+local_beside_remote_star.sql: many () -> { id: int, kind: enum('p' | 'q'), tags: set{text('m' | 'n')}?, local_kind: enum('a' | 'b'), local_tags: set{text('x' | 'y')}? }
 mixed_star.sql: many () -> { id: int, kind: enum('p' | 'q'), tags: set{text('m' | 'n')}?, own_kind: enum('a' | 'b'), own_tags: set{text('x' | 'y')}? }
 other_schema.sql: many () -> { kind: enum('p' | 'q'), tags: set{text('m' | 'n')}? }
 other_schema_join.sql: many () -> { kind: enum('p' | 'q'), own: enum('a' | 'b') }
@@ -9,6 +10,7 @@ own_schema_backquoted.sql: many () -> { kind: enum('a' | 'b'), tags: set{text('x
 own_schema_derived.sql: many () -> { kind: enum('a' | 'b') }
 plain.sql: many () -> { kind: enum('a' | 'b'), tags: set{text('x' | 'y')}? }
 qualified_star.sql: many () -> { id: int, kind: enum('a' | 'b'), tags: set{text('x' | 'y')}?, note: varchar(≤10)? }
+remote_three_part_beside_local.sql: many () -> { kind: enum('p' | 'q'), tags: set{text('x' | 'y')}? }
 same_name_star.sql: many () -> { id: int, kind: enum('p' | 'q'), tags: set{text('m' | 'n')}? }
 same_name_three_part.sql: many () -> { kind: enum('p' | 'q'), own: enum('a' | 'b') }
 three_part_column.sql: many () -> { kind: enum('a' | 'b'), tags: set{text('x' | 'y')}? }

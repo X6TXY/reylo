@@ -337,31 +337,38 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
 /// The one FROM item a qualifier names, under the server's case rules, or `None` where it may name none or several. One that names the schema (`a.items`, `a.items.kind`) reaches only a table named so, or one named alone, which a server that took the reference reads as the current schema's, and never an alias: `a.items` beside `b.items` is the first.
 fn named(items: &[(String, Item)], qualifier: &TableName<'_>) -> Option<usize> {
     let Some(schema) = qualifier.schema else { return crate::mysql_names::item(items.iter().map(|(n, _)| n.as_str()), qualifier.table) };
-    let mut matched = items.iter().enumerate().filter(|(_, (_, item))| match item {
-        Item::Table { schema: written, table, aliased: false } => crate::mysql_names::may_match(table, qualifier.table) && written.as_deref().is_none_or(|w| crate::mysql_names::may_match(w, schema)),
-        _ => false,
-    });
-    match (matched.next(), matched.next()) {
-        (Some((i, _)), None) => Some(i),
+    let tables: Vec<usize> = items.iter().enumerate().filter(|(_, (_, item))| matches!(item, Item::Table { table, aliased: false, .. } if crate::mysql_names::may_match(table, qualifier.table))).map(|(i, _)| i).collect();
+    match of_schema(items, &tables, schema).as_slice() {
+        [one] => Some(*one),
         _ => None,
     }
+}
+
+/// Of `tables`, the FROM items of one table's name, those of `schema`: the ones that name it, where any does, else the ones named alone. A table named alone is the current schema's, and where that is `schema` too, it is the same table as one that names it, so a table that names the schema is always the one meant: `items` beside `b.items` is never `b`'s table but where it is the same one.
+fn of_schema(items: &[(String, Item)], tables: &[usize], schema: &str) -> Vec<usize> {
+    let written = |i: &usize| match &items[*i].1 {
+        Item::Table { schema: Some(written), .. } => Some(crate::mysql_names::may_match(written, schema)),
+        _ => None,
+    };
+    let named: Vec<usize> = tables.iter().copied().filter(|i| written(i) == Some(true)).collect();
+    if !named.is_empty() {
+        return named;
+    }
+    tables.iter().copied().filter(|i| written(i).is_none()).collect()
 }
 
 /// The FROM items an unqualified column may come from. Where the server names the table and schema a result column is read from, and a base table of the FROM is that one, the column is that table's and no other's, as behind `a.items.*, b.items.kind AS b_kind`: the tables the origin names, beside the derived tables and WITH queries, whose origin names the table beneath them. Else every item.
 fn from_origin<'i>(items: &'i [(String, Item)], column: &MysqlColumn) -> Vec<&'i (String, Item)> {
     let Some(origin) = column.org_table.as_deref().filter(|t| !t.is_empty()) else { return items.iter().collect() };
-    let schema = column.schema.as_deref().filter(|s| !s.is_empty());
-    let reaches = |item: &Item| match item {
-        Item::Table { schema: written, table, .. } => crate::mysql_names::may_match(table, origin) && match (written.as_deref(), schema) {
-            (Some(w), Some(s)) => crate::mysql_names::may_match(w, s),
-            _ => true,
-        },
-        _ => false,
+    let tables: Vec<usize> = items.iter().enumerate().filter(|(_, (_, item))| matches!(item, Item::Table { table, .. } if crate::mysql_names::may_match(table, origin))).map(|(i, _)| i).collect();
+    let tables = match column.schema.as_deref().filter(|s| !s.is_empty()) {
+        Some(schema) => of_schema(items, &tables, schema),
+        None => tables,
     };
-    if !items.iter().any(|(_, item)| reaches(item)) {
+    if tables.is_empty() {
         return items.iter().collect();
     }
-    items.iter().filter(|(_, item)| reaches(item) || !matches!(item, Item::Table { .. })).collect()
+    items.iter().enumerate().filter(|(i, (_, item))| tables.contains(i) || !matches!(item, Item::Table { .. })).map(|(_, item)| item).collect()
 }
 
 /// Where a derived table's or a WITH query's query has the column `name`: by its column list, or
@@ -496,8 +503,10 @@ mod tests {
         // A schema in another case is the same schema where the server folds names; two that differ in case alone may be one schema, so neither is taken.
         assert_eq!(named_in("select A.items.kind from a.items"), Some(0));
         assert_eq!(named_in("select a.items.kind from a.items join A.items on true"), None);
-        // A table named alone is the current schema's, which a reference that names a schema may mean; an alias never is.
+        // A table named alone is the current schema's, which a reference that names a schema may mean, but where a table names that schema; an alias never is.
         assert_eq!(named_in("select app.items.kind from items"), Some(0));
+        assert_eq!(named_in("select b.items.kind from items cross join b.items"), Some(1));
+        assert_eq!(named_in("select a.items.kind from items cross join b.items"), Some(0));
         assert_eq!(named_in("select app.items.kind from app.items i"), None);
     }
 

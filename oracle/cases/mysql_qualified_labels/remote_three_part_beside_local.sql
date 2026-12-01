@@ -1,0 +1,1 @@
+select reylo_oracle_labels_app.items.kind, reylo_oracle_mysql_qualified_labels.items.tags from items cross join reylo_oracle_labels_app.items

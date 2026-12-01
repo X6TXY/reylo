@@ -560,7 +560,8 @@ fn server_project(name: &str, url: &str) -> Project {
 /// On SQLite, a table's hover and a statement's read each declared type alike, and a JSON value the statement builds keeps its shape.
 #[test]
 fn a_column_reads_as_declared_in_every_hover_on_sqlite() {
-    let schema = "create table kinds (id integer primary key, n int not null, name varchar(255) not null, price numeric(10,2), note text, data blob, flag boolean, at datetime, doc json, ratio real, anything);\n";
+    // A key declared DESC is no rowid, and holds NULL, however a comment splits its declaration.
+    let schema = "create table kinds (id integer primary key, n int not null, name varchar(255) not null, price numeric(10,2), note text, data blob, flag boolean, at datetime, doc json, ratio real, anything);\ncreate table descending (id INTEGER PRIMARY KEY /* note */ DESC, n int);\n";
     let project = Project::with("declared", schema);
     let mut client = Client::start(&project.0);
     let uri = project.uri("q.sql");
@@ -568,6 +569,9 @@ fn a_column_reads_as_declared_in_every_hover_on_sqlite() {
     let rows = client.both_hovers(&uri, "kinds", &["id", "n", "name", "price", "note", "data", "flag", "at", "doc", "ratio", "anything"]);
     agree(&rows, &[]);
     assert_eq!(rows.iter().map(|(c, d, _)| format!("{c} {d}")).collect::<Vec<_>>(), ["id INTEGER", "n INT", "name varchar(255)", "price numeric(10,2)?", "note TEXT?", "data BLOB?", "flag boolean?", "at datetime?", "doc json?", "ratio REAL?", "anything ANY?"]);
+    let rows = client.both_hovers(&uri, "descending", &["id", "n"]);
+    agree(&rows, &[]);
+    assert_eq!(rows[0].1, "INTEGER?");
 
     let built = "select json_object('id', id, 'odd key', note) as doc, upper(note) as loud from kinds\n";
     client.change(&uri, 2, built);
@@ -596,7 +600,7 @@ fn a_column_reads_as_declared_in_every_hover_on_postgres() {
         ("u", "uuid".into()), ("jb", "jsonb".into()), ("j", "json".into()), ("by", "bytea".into()), ("ta", "text[]".into()), ("va", "varchar(8)[]".into()), ("ia", "int4[]".into()),
         ("mood", mood.clone()), ("role", role.clone()), ("roles", format!("{role}[]")), ("mail", email.clone()), ("mails", format!("{email}[]")), ("addr", address.clone()),
         ("ip", "inet".into()), ("mac", "macaddr".into()), ("bits", "bit(7)".into()), ("vbits", "varbit(5)".into()), ("r", "int4range".into()), ("tv", "tsvector".into()), ("x", "xml".into()), ("m", "money".into()),
-        ("checked", "text check (checked in ('a', 'b'))".into()),
+        ("checked", "text check (checked in ('a', 'b'))".into()), ("ov", "oidvector".into()), ("i2v", "int2vector".into()), ("ova", "oidvector[]".into()),
     ];
     if hstore {
         columns.push(("h", "hstore".into()));
