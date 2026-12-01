@@ -186,17 +186,25 @@ impl Client {
         }
     }
 
-    /// Each column of `table` as its hover and the hover of a statement that selects them all read it: the same type, in the same order.
-    fn agree(&mut self, uri: &str, table: &str) -> Vec<(String, String)> {
-        let text = format!("select * from {table}\n");
-        self.change(uri, 100, &text);
-        let typed = |v: &str| v.lines().filter(|l| l.starts_with("  ")).count() > 0 && v.lines().filter(|l| l.starts_with("  ")).all(|l| l.trim().contains(' '));
-        let listed = self.hover_until(uri, &text, table, typed);
-        let from_table: Vec<(String, String)> = listed.lines().filter(|l| l.starts_with("  ")).map(|l| l.trim().trim_end_matches(',').split_once(' ').map(|(n, t)| (n.to_string(), t.to_string())).unwrap_or_else(|| panic!("an untyped column: {listed}"))).collect();
-        let summary = self.hover_until(uri, &text, "select", |v| v.contains("-- SELECT"));
-        let from_statement: Vec<(String, String)> = sql_lines(&summary).filter(|l| !l.starts_with("--")).map(|l| l.split_once(": ").map(|(n, t)| (n.to_string(), t.to_string())).unwrap()).collect();
-        assert_eq!(from_table, from_statement, "{listed}\n{summary}");
-        from_table
+    /// Each column of `table`: its type as the table's hover reads it, and as the hover of `select <column> from <table>` reads it.
+    fn both_hovers(&mut self, uri: &str, table: &str, columns: &[&str]) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        let mut version = 1000;
+        let mut listed = String::new();
+        for column in columns {
+            version += 1;
+            let text = format!("select {column} from {table}\n");
+            self.change(uri, version, &text);
+            if listed.is_empty() {
+                listed = self.hover_until(uri, &text, table, |v| v.contains(&format!("{table} (")));
+            }
+            let declared = listed.lines().filter_map(|l| l.strip_prefix("  ")).map(|l| l.trim_end_matches(',')).find_map(|l| l.strip_prefix(&format!("{column} "))).unwrap_or_else(|| panic!("no column {column}: {listed}")).to_string();
+            let wanted = format!("\n{column}: ");
+            let summary = self.hover_until(uri, &text, "select", |v| v.contains(&wanted));
+            let inferred = sql_lines(&summary).find_map(|l| l.strip_prefix(&format!("{column}: "))).unwrap_or_else(|| panic!("no analysis of {column}: {summary}")).to_string();
+            out.push((column.to_string(), declared, inferred));
+        }
+        out
     }
 
     fn finish(mut self) {
@@ -225,6 +233,16 @@ fn sql_of(hover: &str) -> String {
     sql_lines(hover).collect::<Vec<_>>().join("\n")
 }
 
+/// Holds each column's two hovers to each other: equal, but for the columns `differ` names, each with why the engine reads it otherwise than the catalog declares it, whose hovers must still differ, so that a list that no longer holds fails.
+fn agree(rows: &[(String, String, String)], differ: &[(&str, &str)]) {
+    let wrong: Vec<String> = rows
+        .iter()
+        .filter(|(column, declared, inferred)| differ.iter().any(|(c, _)| c == column) == (declared == inferred))
+        .map(|(column, declared, inferred)| format!("{column}: the table says {declared}, the statement {inferred}{}", if differ.iter().any(|(c, _)| c == column) { " (listed as differing)" } else { "" }))
+        .collect();
+    assert!(wrong.is_empty(), "{}\n\nevery column:\n{}", wrong.join("\n"), rows.iter().map(|(c, d, i)| format!("{c}: {d} | {i}")).collect::<Vec<_>>().join("\n"));
+}
+
 fn labels(answer: &Value) -> Vec<String> {
     answer["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_string()).collect()
 }
@@ -236,7 +254,7 @@ fn an_editor_gets_types_completion_jumps_and_errors() {
     let uri = project.uri("q.sql");
     client.open(&uri, QUERY);
 
-    let body = client.hover_until(&uri, QUERY, "body", |v| v.contains("posts.body TEXT"));
+    let body = client.hover_until(&uri, QUERY, "body", |v| v.contains("posts.body TEXT") && v.contains("In this result"));
     assert!(body.contains("posts.body TEXT?") && body.contains("In this result: `body: TEXT?`"), "{body}");
     let summary = client.hover(&uri, QUERY, "select");
     assert_eq!(sql_of(&summary), "-- SELECT (many)\n-- param id: INTEGER\nid: INTEGER\nname: TEXT\nbody: TEXT?", "{summary}");
@@ -415,6 +433,7 @@ fn an_editor_gets_types_completion_and_errors_on_clickhouse() {
     run(&admin, &format!("CREATE DATABASE {name}"));
     let url = format!("{}/{name}", address.trim_end_matches('/'));
     run(&Server::of(&url).unwrap(), "CREATE TABLE users (id UInt64, name String, nick Nullable(String)) ENGINE = MergeTree ORDER BY id");
+    run(&Server::of(&url).unwrap(), "CREATE TABLE kinds (u8 UInt8, i64 Int64, f64 Float64, d Decimal(10, 2), dw Decimal(76, 6), s String, fs FixedString(4), lc LowCardinality(String), ns Nullable(String), lcn LowCardinality(Nullable(String)), e8 Enum8('a' = 1, 'b' = 2), e16 Enum16('a' = -300, 'b' = 300), dd Date, dt DateTime, dtu DateTime('UTC'), dt64 DateTime64(3, 'UTC'), uid UUID, ip IPv4, arr Array(String), arrn Array(Nullable(Int32)), m Map(String, UInt32), tup Tuple(x Float64, y String), b Bool) ENGINE = MergeTree ORDER BY u8");
 
     let dir = std::env::temp_dir().join(format!("reylo-lsp-clickhouse-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -439,6 +458,12 @@ fn an_editor_gets_types_completion_and_errors_on_clickhouse() {
 
     let table = client.hover_until(&uri, query, "users", |v| v.contains("id UInt64"));
     assert_eq!(sql_of(&table), "users (\n  id UInt64,\n  name String,\n  nick String?\n)", "{table}");
+    let rows = client.both_hovers(&uri, "kinds", &["u8", "i64", "f64", "d", "dw", "s", "fs", "lc", "ns", "lcn", "e8", "e16", "dd", "dt", "dtu", "dt64", "uid", "ip", "arr", "arrn", "m", "tup", "b"]);
+    agree(&rows, &[]);
+    let declared: Vec<String> = rows.iter().map(|(c, d, _)| format!("{c} {d}")).collect();
+    for want in ["d Decimal(10, 2)", "dw Decimal(76, 6)", "lcn LowCardinality(String)?", "e16 Enum16('a' = -300, 'b' = 300)", "dt64 DateTime64(3, 'UTC')", "arrn Array(Nullable(Int32))"] {
+        assert!(declared.iter().any(|d| d == want), "{want}: {declared:?}");
+    }
 
     client.change(&uri, 2, "SELECT nope FROM users");
     let found = client.wait_for(&uri, "nope");
@@ -449,7 +474,7 @@ fn an_editor_gets_types_completion_and_errors_on_clickhouse() {
     assert_eq!(labels(&client.complete(&uri, typing, "u.")), ["id", "name", "nick"]);
     let from = "SELECT id FROM ";
     client.change(&uri, 4, from);
-    assert_eq!(labels(&client.at("textDocument/completion", &uri, from, "FROM ", true)), ["users"]);
+    assert_eq!(labels(&client.at("textDocument/completion", &uri, from, "FROM ", true)), ["kinds", "users"]);
     client.finish();
 
     run(&admin, &format!("DROP DATABASE IF EXISTS {name}"));
@@ -516,26 +541,10 @@ fn a_statement_behind_another_sessions_lock_waits_rather_than_shows_an_error() {
     run_in(&project.0, &format!("drop table {table}"));
 }
 
-/// A table's hover and a statement's read each column alike, as its declaration names it, and a JSON value the statement builds keeps its shape.
-#[test]
-fn a_column_reads_as_declared_in_every_hover_on_sqlite() {
-    let schema = "create table items (id integer primary key, name varchar(255) not null, price numeric(10,2), note text, data blob);\n";
-    let project = Project::with("declared", schema);
-    let mut client = Client::start(&project.0);
-    let uri = project.uri("q.sql");
-    client.open(&uri, "select 1\n");
-    let columns = client.agree(&uri, "items");
-    let expected: Vec<(String, String)> = [("id", "INTEGER"), ("name", "varchar(255)"), ("price", "numeric(10,2)?"), ("note", "TEXT?"), ("data", "BLOB?")].iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
-    assert_eq!(columns, expected);
 
-    let built = "select json_object('id', id, 'note', note) as doc, upper(note) as loud from items\n";
-    client.change(&uri, 200, built);
-    let summary = client.hover_until(&uri, built, "select", |v| v.contains("doc:"));
-    let lines: Vec<&str> = sql_lines(&summary).collect();
-    assert!(lines.iter().any(|l| l.starts_with("doc: json {") && l.contains("id: INTEGER") && l.contains("note: TEXT?")), "{summary}");
-    assert!(lines.contains(&"loud: TEXT?"), "{summary}");
-    assert!(!summary.contains("UTF-8") && !summary.contains("ill-formed"), "{summary}");
-    client.finish();
+/// `reylo run` of `sql` in `dir`, whether it ran: for what a server may not have, as an extension.
+fn try_run(dir: &Path, sql: &str) -> bool {
+    Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", sql]).current_dir(dir).env_remove("DATABASE_URL").output().is_ok_and(|o| o.status.success())
 }
 
 /// A project whose database is the server at `url`, for a test that skips without one.
@@ -548,40 +557,91 @@ fn server_project(name: &str, url: &str) -> Project {
     Project(dir)
 }
 
-/// On Postgres, the server `REYLO_TEST_PG` names: the hovers read each type as a declaration writes it, alike in a table and a statement, and a database error's message leaves its SQLSTATE to the diagnostic's code. Skipped without one.
+/// On SQLite, a table's hover and a statement's read each declared type alike, and a JSON value the statement builds keeps its shape.
+#[test]
+fn a_column_reads_as_declared_in_every_hover_on_sqlite() {
+    let schema = "create table kinds (id integer primary key, n int not null, name varchar(255) not null, price numeric(10,2), note text, data blob, flag boolean, at datetime, doc json, ratio real, anything);\n";
+    let project = Project::with("declared", schema);
+    let mut client = Client::start(&project.0);
+    let uri = project.uri("q.sql");
+    client.open(&uri, "select 1\n");
+    let rows = client.both_hovers(&uri, "kinds", &["id", "n", "name", "price", "note", "data", "flag", "at", "doc", "ratio", "anything"]);
+    agree(&rows, &[]);
+    assert_eq!(rows.iter().map(|(c, d, _)| format!("{c} {d}")).collect::<Vec<_>>(), ["id INTEGER", "n INT", "name varchar(255)", "price numeric(10,2)?", "note TEXT?", "data BLOB?", "flag boolean?", "at datetime?", "doc json?", "ratio REAL?", "anything ANY?"]);
+
+    let built = "select json_object('id', id, 'odd key', note) as doc, upper(note) as loud from kinds\n";
+    client.change(&uri, 2, built);
+    let summary = client.hover_until(&uri, built, "select", |v| v.contains("doc:"));
+    let lines: Vec<&str> = sql_lines(&summary).collect();
+    assert!(lines.contains(&"doc: json { id: INTEGER, \"odd key\": TEXT? }"), "{summary}");
+    assert!(lines.contains(&"loud: TEXT?"), "{summary}");
+    client.finish();
+}
+
+/// On Postgres, the server `REYLO_TEST_PG` names: a table's hover and a statement's read each declared type alike, the example of the editor's guide reads as declared, a JSON value the statement builds keeps its shape, and a database error's message leaves its SQLSTATE to the diagnostic's code. Skipped without one.
 #[test]
 fn a_column_reads_as_declared_in_every_hover_on_postgres() {
     let Ok(url) = std::env::var("REYLO_TEST_PG") else { return };
     let project = server_project("declared-pg", &url);
-    let (users, posts) = (format!("lsp_users_{}", std::process::id()), format!("lsp_posts_{}", std::process::id()));
-    run_in(&project.0, &format!("drop table if exists {posts}; drop table if exists {users}; create table {users} (id integer primary key, name text not null); create table {posts} (id integer primary key, author_id integer not null references {users}(id), title text not null, body text, published_at timestamptz, code varchar(255), price numeric(10,2), at timestamp(3), tags text[])"));
+    let id = std::process::id();
+    let (users, posts, kinds) = (format!("lsp_users_{id}"), format!("lsp_posts_{id}"), format!("lsp_kinds_{id}"));
+    let (mood, role, email, address) = (format!("lsp_mood_{id}"), format!("\"LspRole{id}\""), format!("lsp_email_{id}"), format!("lsp_address_{id}"));
+    let hstore = try_run(&project.0, "create extension if not exists hstore");
+    run_in(&project.0, &format!("drop table if exists {posts}, {users}, {kinds}; drop type if exists {mood}, {role}, {address}; drop domain if exists {email}; create type {mood} as enum ('sad', 'ok'); create type {role} as enum ('ADMIN', 'USER'); create domain {email} as varchar(255) check (value like '%@%'); create type {address} as (street text, zip varchar(10))"));
+    run_in(&project.0, &format!("create table {users} (id integer primary key, name text not null); create table {posts} (id integer primary key, author_id integer not null references {users}(id), title text not null, body text, published_at timestamptz)"));
+    let mut columns = vec![
+        ("i2", "int2".to_string()), ("i4", "int4 not null".into()), ("i8", "int8".into()), ("t", "text".into()), ("v", "varchar(255)".into()), ("vv", "varchar".into()), ("c", "char(5)".into()),
+        ("n", "numeric(10,2)".into()), ("nn", "numeric".into()), ("f8", "float8".into()), ("f4", "float4".into()), ("b", "bool".into()), ("d", "date".into()), ("tm", "time(3)".into()), ("tz", "timetz".into()),
+        ("ts", "timestamp".into()), ("ts3", "timestamp(3)".into()), ("tstz", "timestamptz".into()), ("tstz0", "timestamptz(0)".into()), ("iv", "interval".into()), ("ivs", "interval second(1)".into()),
+        ("u", "uuid".into()), ("jb", "jsonb".into()), ("j", "json".into()), ("by", "bytea".into()), ("ta", "text[]".into()), ("va", "varchar(8)[]".into()), ("ia", "int4[]".into()),
+        ("mood", mood.clone()), ("role", role.clone()), ("roles", format!("{role}[]")), ("mail", email.clone()), ("mails", format!("{email}[]")), ("addr", address.clone()),
+        ("ip", "inet".into()), ("mac", "macaddr".into()), ("bits", "bit(7)".into()), ("vbits", "varbit(5)".into()), ("r", "int4range".into()), ("tv", "tsvector".into()), ("x", "xml".into()), ("m", "money".into()),
+        ("checked", "text check (checked in ('a', 'b'))".into()),
+    ];
+    if hstore {
+        columns.push(("h", "hstore".into()));
+    }
+    let postgis = try_run(&project.0, "create extension if not exists postgis");
+    if postgis {
+        columns.push(("geo", "geometry(Point, 4326)".into()));
+        columns.push(("geoz", "geometry(LineStringZ)".into()));
+    }
+    let vector = try_run(&project.0, "create extension if not exists vector");
+    if vector {
+        columns.push(("vec", "vector(3)".into()));
+    }
+    run_in(&project.0, &format!("create table {kinds} ({})", columns.iter().map(|(c, t)| format!("{c} {t}")).collect::<Vec<_>>().join(", ")));
     let mut client = Client::start(&project.0);
     let uri = project.uri("q.sql");
+    client.open(&uri, "select 1\n");
+
+    let names: Vec<&str> = columns.iter().map(|(c, _)| *c).collect();
+    let rows = client.both_hovers(&uri, &kinds, &names);
+    agree(&rows, &[("checked", "a CHECK's list of values narrows a column's text, which the table declares as text"), ("mail", "the engine reads a column of a domain as the domain's base type, which keeps its length")]);
+
     let query = format!("select u.id, u.name, p.title, p.published_at\nfrom {users} u\nleft join {posts} p on p.author_id = u.id\nwhere u.id = :id\n");
-    client.open(&uri, &query);
-    let summary = client.hover_until(&uri, &query, "select", |v| v.contains("-- SELECT"));
+    client.change(&uri, 2, &query);
+    let summary = client.hover_until(&uri, &query, "select", |v| v.contains("published_at"));
     assert_eq!(sql_of(&summary), "-- SELECT (many)\n-- param id: int4\nid: int4\nname: text\ntitle: text?\npublished_at: timestamptz?", "{summary}");
     let table = client.hover_until(&uri, &query, &posts, |v| v.contains("title text"));
-    assert_eq!(sql_of(&table), format!("{posts} (\n  id int4,\n  author_id int4,\n  title text,\n  body text?,\n  published_at timestamptz?,\n  code varchar(255)?,\n  price numeric(10,2)?,\n  at timestamp(3)?,\n  tags text?[]?\n)"), "{table}");
-    client.agree(&uri, &posts);
+    assert_eq!(sql_of(&table), format!("{posts} (\n  id int4,\n  author_id int4,\n  title text,\n  body text?,\n  published_at timestamptz?\n)"), "{table}");
 
     let built = format!("select u.id, (select json_agg(json_build_object('title', p.title, 'body', p.body)) from {posts} p where p.author_id = u.id) as posts from {users} u\n");
-    client.change(&uri, 200, &built);
+    client.change(&uri, 3, &built);
     let summary = client.hover_until(&uri, &built, "select", |v| v.contains("posts:"));
     // The subquery's aggregate is NULL where there are no rows, and the parentheses keep that `?` off the shape.
     assert!(sql_lines(&summary).any(|l| l == "posts: (json { title: text, body: text? }[])?"), "{summary}");
-    assert!(!summary.contains("¬NUL"), "{summary}");
 
     let typo = format!("select u.nmae from {users} u\n");
-    client.change(&uri, 300, &typo);
+    client.change(&uri, 4, &typo);
     let found = client.wait_for(&uri, "column u.nmae does not exist");
     assert_eq!(found[0]["code"], "42703", "{found}");
     assert_eq!(found[0]["message"], "column u.nmae does not exist", "{found}");
     client.finish();
-    run_in(&project.0, &format!("drop table {posts}; drop table {users}"));
+    run_in(&project.0, &format!("drop table {posts}, {users}, {kinds}; drop type {mood}, {role}, {address}; drop domain {email}"));
 }
 
-/// On MySQL, the server `REYLO_TEST_MYSQL` names, as on Postgres; a MySQL error's name, which the message gives, is left out as its number is the diagnostic's code. Skipped without one.
+/// On MySQL, the server `REYLO_TEST_MYSQL` names: a table's hover and a statement's read each declared type alike, and a MySQL error's name, which the message gives, is left out as its number is the diagnostic's code. Skipped without one.
 #[test]
 fn a_column_reads_as_declared_in_every_hover_on_mysql() {
     let Ok(server) = std::env::var("REYLO_TEST_MYSQL") else { return };
@@ -589,13 +649,19 @@ fn a_column_reads_as_declared_in_every_hover_on_mysql() {
     let project = server_project("declared-mysql", &server);
     run_in(&project.0, &format!("drop database if exists {name}; create database {name}"));
     std::fs::write(project.0.join(".env"), format!("DATABASE_URL={}/{name}\n", server.trim_end_matches('/'))).unwrap();
-    run_in(&project.0, "create table items (id int unsigned primary key, name varchar(255) not null, price decimal(10,2), note text, kind enum('a','b'))");
+    let columns = [
+        ("ti", "tinyint"), ("si", "smallint"), ("mi", "mediumint"), ("i", "int not null"), ("bi", "bigint"), ("iu", "int unsigned"), ("biu", "bigint unsigned"), ("flag", "tinyint(1)"),
+        ("amount", "decimal(10,2)"), ("f", "float"), ("d", "double"), ("c", "char(5)"), ("v", "varchar(255)"), ("tt", "tinytext"), ("tx", "text"), ("mt", "mediumtext"), ("lt", "longtext"),
+        ("tb", "tinyblob"), ("bl", "blob"), ("mb", "mediumblob"), ("lb", "longblob"), ("bn", "binary(3)"), ("vb", "varbinary(8)"), ("e", "enum('a','b')"), ("st", "set('x','y')"),
+        ("dt", "date"), ("dtt", "datetime"), ("dt3", "datetime(3)"), ("ts4", "timestamp(4) null"), ("tm", "time"), ("tm5", "time(5)"), ("y", "year"), ("j", "json"), ("bt", "bit(8)"), ("pt", "point"),
+    ];
+    run_in(&project.0, &format!("create table items ({})", columns.iter().map(|(c, t)| format!("{c} {t}")).collect::<Vec<_>>().join(", ")));
     let mut client = Client::start(&project.0);
     let uri = project.uri("q.sql");
     client.open(&uri, "select 1\n");
-    let columns = client.agree(&uri, "items");
-    let expected: Vec<(String, String)> = [("id", "int unsigned"), ("name", "varchar(255)"), ("price", "decimal(10,2)?"), ("note", "text?"), ("kind", "enum('a', 'b')?")].iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
-    assert_eq!(columns, expected);
+    let names: Vec<&str> = columns.iter().map(|(c, _)| *c).collect();
+    let rows = client.both_hovers(&uri, "items", &names);
+    agree(&rows, &[("pt", "the prepare names every spatial type GEOMETRY")]);
 
     let typo = "select nmae from items\n";
     client.change(&uri, 300, typo);
